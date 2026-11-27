@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,29 @@ import structlog
 from engine.core.database import Database
 
 logger = structlog.stdlib.get_logger()
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def has_retryable_stage_failure(result_json: str | None) -> bool:
+    """Check a stored result for a failed stage explicitly marked retryable."""
+    if not isinstance(result_json, str):
+        return False
+    try:
+        result = json.loads(result_json, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(result, dict):
+        return False
+    outcomes = result.get("stage_outcomes")
+    return isinstance(outcomes, dict) and any(
+        isinstance(outcome, dict)
+        and outcome.get("status") == "failed"
+        and outcome.get("retryable") is True
+        for outcome in outcomes.values()
+    )
 
 
 class TaskStatus(StrEnum):
@@ -251,13 +275,41 @@ async def enqueue_library(
     priority: int = 0,
     current_pipeline_version: str | None = None,
     force_rerun: bool = False,
+    retry_stage_failures: bool = False,
 ) -> int:
     """Enqueue all photos in a library that have file_hash (阶段 2 已完成).
 
     只对已补齐 SHA-256 的 photo 入队，避免把"还没准备好"的 photo 提前分析。
     传 current_pipeline_version 让 enqueue_photos 跳过已分析的，避免重复点击
     「开始分析」累积 task_queue（之前 bug：3173 个 task / 783 个 photo = 4× 膨胀）。
+
+    Retry mode selects current results with retryable stage failures and persists
+    force-rerun intent so the selected tasks can also resume after a restart.
     """
+    if retry_stage_failures:
+        # Keep eligibility and task insertion in the same write transaction.
+        async with db.transaction() as conn:
+            async with conn.execute(
+                "SELECT p.id, ar.result_json FROM photos p "
+                "JOIN analysis_results ar ON ar.photo_id=p.id "
+                "AND ar.is_active=1 AND ar.input_revision=p.input_revision "
+                "WHERE p.library_id=? AND p.file_hash IS NOT NULL AND p.input_needs_scan=0",
+                (library_id,),
+            ) as cur:
+                photo_ids = [
+                    str(row["id"])
+                    async for row in cur
+                    if has_retryable_stage_failure(row["result_json"])
+                ]
+            return await enqueue_photos(
+                db,
+                library_id,
+                photo_ids,
+                priority=priority,
+                current_pipeline_version=current_pipeline_version,
+                force_rerun=True,
+            )
+
     async with db.read_snapshot() as conn, conn.execute(
         "SELECT id FROM photos WHERE library_id = ? AND file_hash IS NOT NULL",
         (library_id,),

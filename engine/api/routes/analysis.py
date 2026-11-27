@@ -154,37 +154,36 @@ async def start_batch(
     request: Request,
     body: AnalysisBatchRequest,
 ) -> AnalysisBatchResponse:
-    """POST /analysis/batch — enqueue all photos in library + spawn worker.
+    """Enqueue library analysis and start its worker.
 
-    安全网：先同步补齐 SHA-256（如果 import 后台任务还没跑完），再入队。
-    enqueue_library 只会取 file_hash IS NOT NULL 的照片，所以这一步保证用户
-    手动触发分析时不会因哈希未完成而 enqueued=0。
+    Full-library requests backfill hashes first. Targeted retries use the
+    already-scanned inputs and skip photos still awaiting a scan or hash.
     """
     db = await _db(request)
     pipeline = await _pipeline(request)
     await _ensure_library_source_available(db, body.library_id)
 
-    async with (
-        db.read_snapshot() as conn,
-        conn.execute(
-            "SELECT file_path FROM photos WHERE library_id=? AND input_needs_scan=1",
-            (body.library_id,),
-        ) as cur,
-    ):
-        pending_rescan = [Path(row["file_path"]) for row in await cur.fetchall()]
-    # A partial relink can retain missing rows for history. They are excluded
-    # from hash backfill and the queue, so they cannot prevent other work.
-    if pending_rescan and await asyncio.to_thread(_has_rescannable_input, pending_rescan):
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "source_changed",
-                "message": "Update the folder before retrying analysis",
-            },
-        )
+    if not body.retry_stage_failures:
+        async with (
+            db.read_snapshot() as conn,
+            conn.execute(
+                "SELECT file_path FROM photos WHERE library_id=? AND input_needs_scan=1",
+                (body.library_id,),
+            ) as cur,
+        ):
+            pending_rescan = [Path(row["file_path"]) for row in await cur.fetchall()]
+        # A partial relink can retain missing rows for history. They are excluded
+        # from hash backfill and the queue, so they cannot prevent other work.
+        if pending_rescan and await asyncio.to_thread(_has_rescannable_input, pending_rescan):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "source_changed",
+                    "message": "Update the folder before retrying analysis",
+                },
+            )
 
-    # 同步补哈希（幂等，已有哈希的 photo 直接跳过；空集时秒级返回）
-    await backfill_hashes(db, body.library_id)
+        await backfill_hashes(db, body.library_id)
 
     # Serialize per-library batch startup so concurrent POST /analysis/batch calls
     # cannot race between checking active tasks, clearing terminal rows, and spawning.
@@ -215,7 +214,7 @@ async def start_batch(
             finally:
                 _workers.pop(body.library_id, None)
 
-        if body.force_rerun and _has_active_tasks(existing_stats):
+        if (body.force_rerun or body.retry_stage_failures) and _has_active_tasks(existing_stats):
             raise HTTPException(
                 status_code=409,
                 detail="Cannot force rerun while this library already has active analysis tasks",
@@ -232,6 +231,7 @@ async def start_batch(
             body.library_id,
             current_pipeline_version=pipeline.pipeline_version,
             force_rerun=body.force_rerun,
+            retry_stage_failures=body.retry_stage_failures,
         )
 
         stats = await get_stats(db, body.library_id)
@@ -246,7 +246,7 @@ async def start_batch(
             pipeline,
             body.library_id,
             settings.analysis_concurrency,
-            force_rerun=body.force_rerun,
+            force_rerun=body.force_rerun or body.retry_stage_failures,
         )
 
         stats = await get_stats(db, body.library_id)

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 RunDesiredState = Literal["running", "paused", "cancelled", "completed"]
 
@@ -17,6 +17,16 @@ class AnalysisBatchRequest(BaseModel):
         default=False,
         description="Ignore cache hits and rerun ONNX pipeline",
     )
+    retry_stage_failures: bool = Field(
+        default=False,
+        description="Retry only photos with a retryable stage failure",
+    )
+
+    @model_validator(mode="after")
+    def validate_rerun_mode(self) -> Self:
+        if self.force_rerun and self.retry_stage_failures:
+            raise ValueError("force_rerun and retry_stage_failures are mutually exclusive")
+        return self
 
 
 class AnalysisBatchResponse(BaseModel):

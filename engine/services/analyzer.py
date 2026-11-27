@@ -215,7 +215,10 @@ async def _analyze_photo(
         t_cache_start = time.perf_counter()
         cached = await get_result_for_version(db, photo_id, current_version)
         t_cache_ms = (time.perf_counter() - t_cache_start) * 1000
-        if cached is not None:
+        if cached is not None and not any(
+            stage.status == "failed" and stage.retryable is True
+            for stage in cached.stage_outcomes.values()
+        ):
             # 命中仍需确保 active（可能被手动切换过）
             if before != await asyncio.to_thread(source_fingerprint, file_path, companion_path):
                 raise SourceChangedError(photo_id, revision, "Photo changed during cache lookup")
