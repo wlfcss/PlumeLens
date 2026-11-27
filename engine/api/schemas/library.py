@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 # 共用 species_source union：避免 typo 静默通过（schema audit C 修复）
 SpeciesSource = Literal[
@@ -151,7 +152,7 @@ class DetectionIdentity(BaseModel):
 
     index: int = 0
     bbox: BBox
-    quality: dict[str, float] | None = None  # clipiqa/hyperiqa/combined
+    quality: dict[str, float] | None = None
     species: str | None = None
     species_latin: str | None = None
     species_english: str | None = None
@@ -161,6 +162,21 @@ class DetectionIdentity(BaseModel):
     # 的 _compute_detection_species_source）。photo-level species_source 由 best
     # detection 的 species_source 决定。
     species_source: SpeciesSource = "none"
+
+    @field_validator("quality", mode="before")
+    @classmethod
+    def _normalize_quality(cls, value: object) -> object:
+        if not isinstance(value, Mapping):
+            return value
+        raw = cast("Mapping[object, object]", value)
+        normalized: dict[object, object] = {}
+        for key, score in raw.items():
+            if key == "sharpness_source" and score in ("eye", "head", "none"):
+                continue
+            if key == "eye_sharpness" and score is None:
+                continue
+            normalized[key] = score
+        return normalized
 
 
 class DetectionSummary(DetectionIdentity):

@@ -34,7 +34,11 @@ from engine.pipeline.pose import (
     PoseDetector,
 )
 from engine.pipeline.preprocess import crop_bbox, expand_for_iqa, load_image_u8
-from engine.pipeline.quality import IQA_NONFINITE_FALLBACK_SCORE, QualityAssessor
+from engine.pipeline.quality import (
+    IQA_NONFINITE_FALLBACK_SCORE,
+    QualityAssessor,
+    compute_head_eye_sharpness,
+)
 from engine.pipeline.runtime import (
     create_session,
     prune_stale_coreml_caches,
@@ -58,7 +62,7 @@ _GRADE_ORDER: dict[str, int] = {
     "usable": 2,
     "select": 3,
 }
-_ALGORITHM_VERSION = b"alg:v10-best-final-grade"
+_ALGORITHM_VERSION = b"alg:v11-head-eye-local-sharpness"
 
 
 def _select_best_detection(detections: Sequence[BirdAnalysis]) -> BirdAnalysis | None:
@@ -515,6 +519,7 @@ class PipelineManager:
         h.update(f"iqe:{self._settings.iqa_expand_ratio}".encode())
         h.update(f"iqar:{self._settings.iqa_max_aspect_ratio}".encode())
         # 算法版本:bump 每当评分/降档逻辑变(pose penalty / grading / species 口径)。
+        # v11:记录眼部或头部的局部锐度。
         # v10:多鸟主检测按姿态调整后的评级优先，再比较 IQA 综合分。
         # v9:IQA 综合分权重再次调整为 0.40 CLIPIQA / 0.60 HyperIQA — HyperIQA 技术
         # 质量(锐度/噪声/曝光)略主导,CLIPIQA+ 语义/构图作辅助。比 v8 (0.55/0.45)
@@ -874,6 +879,16 @@ class PipelineManager:
                 from engine.pipeline.models import QualityScores
 
                 scores = QualityScores(clipiqa=0.5, hyperiqa=0.5, combined=0.5)
+            eye_sharpness, sharpness_source = compute_head_eye_sharpness(
+                image,
+                box,
+                pose_info,
+                eye_threshold=self._settings.pose_eye_threshold,
+                head_threshold=self._settings.pose_head_threshold,
+            )
+            scores = scores.model_copy(
+                update={"eye_sharpness": eye_sharpness, "sharpness_source": sharpness_source}
+            )
             t_iqa_ms += (time.perf_counter() - _t) * 1000
             iqa_grade = grade(scores.combined, self._settings.grade_thresholds)
             # Step 3c: pose 调整(降档:头不可见 -2 / 眼不可见 -1;升档:头眼齐 + 飞版 +1)

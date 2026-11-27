@@ -197,6 +197,80 @@ def test_analyze_sync_zero_birds_returns_empty_result(tmp_path: Path) -> None:
     assert (res.image_width, res.image_height) == (300, 200)
 
 
+def test_compute_version_changes_with_head_eye_sharpness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pm = PipelineManager(Settings(data_dir=tmp_path))
+    checksums = {"yolo": "test-checksum"}
+
+    assert manager._ALGORITHM_VERSION.startswith(b"alg:v11")
+    version = pm._compute_version(checksums)
+    rules_digest = pm.version_descriptor["rules_digest"]
+    assert pm._compute_version(checksums) == version
+    assert pm.version_descriptor["rules_digest"] == rules_digest
+
+    monkeypatch.setattr(manager, "_ALGORITHM_VERSION", b"alg:v10-best-final-grade")
+    assert pm._compute_version(checksums) != version
+    assert pm.version_descriptor["rules_digest"] != rules_digest
+
+
+@pytest.mark.parametrize("with_assessor", [True, False])
+@pytest.mark.parametrize("eye_visible", [True, False])
+def test_analyze_sync_records_local_sharpness_per_detection(
+    tmp_path: Path, with_assessor: bool, eye_visible: bool
+) -> None:
+    pm = PipelineManager(
+        Settings(data_dir=tmp_path, pose_eye_threshold=0.7, pose_head_threshold=0.35)
+    )
+    pm._detector = MagicMock()
+    pm._detector.detect.return_value = [
+        BoundingBox(x1=20, y1=y - 20, x2=100, y2=y + 20, confidence=0.9) for y in (210, 250, 290)
+    ]
+    pm._pose = MagicMock()
+    eye_pose = _make_pose(posture="flying")
+    eye = Keypoint(x=50, y=210, confidence=0.9)
+    eye_pose.left_eye = eye_pose.right_eye = eye
+    head_pose = _make_pose(eye_visible=eye_visible)
+    head = Keypoint(x=50, y=250, confidence=0.4)
+    head_pose.bill = head_pose.crown = head_pose.nape = head
+    head_pose.left_eye = head_pose.right_eye = head.model_copy(update={"confidence": 0.6})
+    pm._pose.detect.side_effect = [eye_pose, head_pose, None]
+    combined = 0.65 if with_assessor else 0.5
+    if with_assessor:
+        pm._assessor = MagicMock()
+        pm._assessor.assess.return_value = QualityScores(
+            clipiqa=combined, hyperiqa=combined, combined=combined
+        )
+
+    # The landmarks are below the original height and inside the oriented image.
+    path = tmp_path / "oriented.jpg"
+    image = Image.fromarray(np.full((120, 320, 3), 128, dtype=np.uint8))
+    exif = image.getexif()
+    exif[274] = 6
+    image.save(path, exif=exif)
+    result = pm._analyze_sync(path, photo_id="local-sharpness")
+
+    assert (result.image_width, result.image_height) == (120, 320)
+    assert result.bird_count == 3
+    eye_bird, head_bird, no_pose_bird = result.detections
+    assert (eye_bird.quality.eye_sharpness, eye_bird.quality.sharpness_source) == (0.0, "eye")
+    assert (head_bird.quality.eye_sharpness, head_bird.quality.sharpness_source) == (0.0, "head")
+    assert (no_pose_bird.quality.eye_sharpness, no_pose_bird.quality.sharpness_source) == (
+        None,
+        "none",
+    )
+    assert [bird.quality.combined for bird in result.detections] == [combined] * 3
+    base_grade = QualityGrade.USABLE if with_assessor else QualityGrade.RECORD
+    flying_grade = QualityGrade.SELECT if with_assessor else QualityGrade.USABLE
+    head_grade = (
+        base_grade
+        if eye_visible
+        else (QualityGrade.RECORD if with_assessor else QualityGrade.REJECT)
+    )
+    assert [bird.grade for bird in result.detections] == [flying_grade, head_grade, base_grade]
+    assert result.best is eye_bird
+
+
 def test_analyze_sync_falls_back_to_cpu_detector_and_picks_highest_combined_bird(
     tmp_path: Path,
 ) -> None:

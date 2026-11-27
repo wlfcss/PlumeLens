@@ -6,13 +6,14 @@ from __future__ import annotations
 import math
 import threading
 import time
-from typing import TypeAlias
+from typing import Literal, TypeAlias
 
+import cv2
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from engine.pipeline.models import QualityScores
+from engine.pipeline.models import BoundingBox, Keypoint, PoseInfo, QualityScores
 
 # Type alias for ONNX InferenceSession (avoid import at module level for testability)
 OrtSession: TypeAlias = object  # onnxruntime.InferenceSession
@@ -22,6 +23,73 @@ OrtSession: TypeAlias = object  # onnxruntime.InferenceSession
 # 这里仅负责把任意 crop 变成 raw RGB 0-1 的 224×224 tensor。
 IQA_INPUT_SIZE = 224
 IQA_NONFINITE_FALLBACK_SCORE = 0.5
+
+
+def compute_head_eye_sharpness(
+    image: NDArray[np.uint8],
+    bbox: BoundingBox,
+    pose: PoseInfo | None,
+    *,
+    eye_threshold: float = 0.42,
+    head_threshold: float = 0.45,
+) -> tuple[float | None, Literal["eye", "head", "none"]]:
+    """Measure local Laplacian energy around visible landmarks in oriented RGB pixels."""
+    try:
+        if (
+            pose is None
+            or not isinstance(image, np.ndarray)
+            or image.dtype != np.uint8
+            or image.ndim != 3
+            or image.shape[2] != 3
+            or image.size == 0
+        ):
+            return None, "none"
+        height, width = image.shape[:2]
+        x1, y1, x2, y2 = bbox.x1, bbox.y1, bbox.x2, bbox.y2
+        if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+            return None, "none"
+
+        bird_size = min(x2 - x1, y2 - y1)
+        if bird_size < 5:
+            return None, "none"
+        regions: tuple[
+            tuple[Literal["eye", "head"], bool, tuple[Keypoint, ...], float, float], ...
+        ] = (
+            ("eye", pose.eye_visible, (pose.left_eye, pose.right_eye), eye_threshold, 0.10),
+            ("head", pose.head_visible, (pose.bill, pose.crown, pose.nape), head_threshold, 0.15),
+        )
+        for source, visible, points, threshold, fraction in regions:
+            if not visible:
+                continue
+            # Scale the window to the bird, with a minimum patch and a cap for close-ups.
+            radius = max(4, min(64, round(bird_size * fraction)))
+            energies: list[float] = []
+            for point in points:
+                if not (
+                    math.isfinite(point.confidence)
+                    and point.confidence >= threshold
+                    and 0 <= point.x < width
+                    and 0 <= point.y < height
+                ):
+                    continue
+                x, y = math.floor(point.x), math.floor(point.y)
+                crop = image[
+                    max(0, y - radius) : min(height, y + radius + 1),
+                    max(0, x - radius) : min(width, x + radius + 1),
+                ]
+                if min(crop.shape[:2]) < 5:
+                    continue
+                gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+                laplacian = cv2.Laplacian(gray, cv2.CV_32F)
+                # Exclude the filter border so the score reflects measured pixels.
+                energies.append(float(np.mean(laplacian[1:-1, 1:-1] ** 2)))
+            if energies:
+                energy = sum(energies) / len(energies)
+                return energy / (energy + 100.0), source
+    except Exception:
+        # Malformed input or an OpenCV failure should leave sharpness unavailable.
+        pass
+    return None, "none"
 
 
 def _preprocess_for_iqa(crop: NDArray[np.float32] | NDArray[np.uint8]) -> NDArray[np.float32]:

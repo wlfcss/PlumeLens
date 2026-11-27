@@ -1,6 +1,7 @@
 """Pydantic data models for pipeline input/output."""
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -22,6 +23,8 @@ class QualityScores(BaseModel):
     clipiqa: float
     hyperiqa: float
     combined: float  # weighted: 0.40 * clipiqa + 0.60 * hyperiqa
+    eye_sharpness: float | None = None
+    sharpness_source: Literal["eye", "head", "none"] = "none"
 
 
 class QualityGrade(StrEnum):
