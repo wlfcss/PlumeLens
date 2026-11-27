@@ -12,7 +12,7 @@
  * helpers / 公用组件下放后,这是最后一块 review-modal → @/App 的反向依赖。
  */
 
-import { BookOpenText, ExternalLink, Feather, X } from 'lucide-react'
+import { BookOpenText, ExternalLink, Feather, Shield, X } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { useTranslation } from 'react-i18next'
@@ -22,6 +22,7 @@ import { SectionLabel } from '@/components/common/section-label'
 import { openExternalLink } from '@/lib/external-link'
 import { speciesArtworkAssetUrl } from '@/lib/species-artwork'
 import { formatSpeciesPinyin } from '@/lib/species-pinyin'
+import { resolveSpeciesRarity, speciesProtectionLabelKey } from '@/lib/species-rarity'
 import {
   getSpeciesWiki,
   resolveSpeciesCanonicalSci,
@@ -93,6 +94,12 @@ export function SpeciesInfoPopover({
   if (!detail) return null
 
   const wiki = detail.wiki
+  const rarity = resolveSpeciesRarity({
+    canonicalSci: detail.canonicalSci,
+    englishName: detail.englishName,
+    latinName: detail.latinName,
+    name: detail.name,
+  })
   const extract = bodyLoading
     ? t('archive.detail.loadingExtract')
     : (wikiBody?.zh_extract ?? wikiBody?.en_extract ?? t('speciesDetail.noExtract'))
@@ -151,6 +158,23 @@ export function SpeciesInfoPopover({
           </div>
 
           <div className="species-detail-popover__facts">
+            <span
+              className={cn(
+                'species-detail-popover__tier',
+                `species-detail-popover__tier--${rarity.tier}`,
+              )}
+              data-protection-group={rarity.group}
+              data-rarity-tier={rarity.tier}
+              data-testid="species-detail-protection-tier"
+            >
+              <Shield className="h-3.5 w-3.5" aria-hidden="true" />
+              {t('speciesDetail.protectLevel')} <b>{t(speciesProtectionLabelKey(rarity.group))}</b>
+            </span>
+            {wiki?.iucn ? (
+              <span>
+                {t('speciesDetail.iucn')} <b>{wiki.iucn}</b>
+              </span>
+            ) : null}
             {detail.englishName ? (
               <span>
                 {t('speciesDetail.englishName')} <b>{detail.englishName}</b>
@@ -159,16 +183,6 @@ export function SpeciesInfoPopover({
             {familyName ? (
               <span>
                 {t('speciesDetail.family')} <b>{familyName}</b>
-              </span>
-            ) : null}
-            {wiki?.protect_level ? (
-              <span>
-                {t('speciesDetail.protectLevel')} <b>{wiki.protect_level}</b>
-              </span>
-            ) : null}
-            {wiki?.iucn ? (
-              <span>
-                {t('speciesDetail.iucn')} <b>{wiki.iucn}</b>
               </span>
             ) : null}
           </div>

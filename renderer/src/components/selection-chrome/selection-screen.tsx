@@ -257,6 +257,38 @@ export function SelectionScreen({
     [setFocusedPhotoId],
   )
 
+  const handleToggleSpeciesFilter = useCallback(
+    (speciesKey: string) => {
+      const current = speciesFilterProps.filter
+      const isOnlySelected = current.keys.length === 1 && current.keys[0] === speciesKey
+      const nextKeys = isOnlySelected
+        ? []
+        : current.keys.includes(speciesKey)
+          ? current.keys.filter((key) => key !== speciesKey)
+          : [speciesKey]
+      speciesFilterProps.onChange({ ...current, keys: nextKeys })
+    },
+    [speciesFilterProps],
+  )
+
+  const handleClearSpeciesFilter = useCallback(() => {
+    const current = speciesFilterProps.filter
+    if (current.keys.length === 0) return
+    speciesFilterProps.onChange({ ...current, keys: [] })
+  }, [speciesFilterProps])
+
+  const analysisPausedOrCancelled =
+    progressEvent?.desired_state === 'paused' || progressEvent?.desired_state === 'cancelled'
+  const isAnalyzing = Boolean(
+    analysisStarting ||
+      activeFolder?.status === 'scanning' ||
+      activeFolder?.status === 'hashing' ||
+      (activeFolder?.status === 'analyzing_partial' && !analysisPausedOrCancelled) ||
+      (progressEvent &&
+        progressEvent.pending + progressEvent.processing > 0 &&
+        !analysisPausedOrCancelled),
+  )
+
   if (!activeFolder) {
     return (
       <main className="empty-screen">
@@ -433,13 +465,17 @@ export function SelectionScreen({
       </button>
 
       <InspectorPanel
+        activeSpeciesKeys={speciesFilterProps.filter.keys}
         allPhotos={workspace.photos}
         folder={activeFolder}
         folderGroups={activeFolderGroups}
         folderPhotos={folderPhotos}
         folderSummary={activeFolderSummary}
+        isAnalyzing={isAnalyzing}
+        onClearSpeciesFilter={handleClearSpeciesFilter}
         onOpenReview={onOpenReview}
         onSetDecision={onSetDecision}
+        onToggleSpeciesFilter={handleToggleSpeciesFilter}
         photo={focusedPhoto}
         setFocusedPhotoId={setFocusedPhotoId}
         sourceMissing={activeFolder.status === 'path_missing'}

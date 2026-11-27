@@ -4088,6 +4088,30 @@ button:disabled {
   gap: 8px;
 }
 
+.shooting-report__analyzing {
+  display: grid;
+  gap: 6px;
+  border: 1px dashed color-mix(in srgb, var(--pl-success) 32%, var(--pl-border-0));
+  border-radius: var(--pl-radius-sm);
+  background:
+    linear-gradient(135deg, rgba(116, 212, 135, 0.08), rgba(255, 255, 255, 0.012) 64%),
+    rgba(255, 255, 255, 0.014);
+  padding: 12px;
+}
+
+.shooting-report__analyzing strong {
+  color: var(--pl-fg-0);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.shooting-report__analyzing p {
+  margin: 0;
+  color: var(--pl-fg-2);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
 .shooting-report-metric {
   display: flex;
   min-height: 70px;
@@ -4176,6 +4200,38 @@ button:disabled {
   margin: 0;
 }
 
+.shooting-report__section-hint {
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--pl-fg-3);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shooting-report__clear-filter {
+  margin-left: auto;
+  flex: 0 0 auto;
+  border: 1px solid color-mix(in srgb, var(--pl-success) 35%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--pl-success) 14%, transparent);
+  color: var(--pl-success);
+  cursor: pointer;
+  font-family: var(--pl-font-data);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 4px 8px;
+  transition:
+    background-color var(--pl-motion-fast) var(--pl-ease),
+    border-color var(--pl-motion-fast) var(--pl-ease);
+}
+
+.shooting-report__clear-filter:hover {
+  border-color: color-mix(in srgb, var(--pl-success) 56%, transparent);
+  background: color-mix(in srgb, var(--pl-success) 22%, transparent);
+}
+
 .shooting-report__section p {
   margin: 0;
   color: var(--pl-fg-2);
@@ -4190,48 +4246,147 @@ button:disabled {
 
 .shooting-achievement-card {
   --achievement-tone: var(--pl-success);
+  --achievement-border: color-mix(in srgb, var(--pl-success) 20%, transparent);
+  --achievement-glow: rgba(116, 212, 135, 0.12);
+  --achievement-shadow: none;
 
+  position: relative;
   display: grid;
   width: 100%;
-  grid-template-columns: 42px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 9px;
+  grid-template-columns: minmax(0, 1fr) 30px;
+  align-items: stretch;
   min-width: 0;
   overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--pl-success) 20%, transparent);
+  border: 1px solid var(--achievement-border);
   border-radius: var(--pl-radius-sm);
   background:
-    linear-gradient(90deg, rgba(116, 212, 135, 0.12), transparent 54%), rgba(255, 255, 255, 0.012);
+    linear-gradient(95deg, var(--achievement-glow), transparent 56%), rgba(255, 255, 255, 0.012);
+  box-shadow: var(--achievement-shadow);
   color: inherit;
-  cursor: pointer;
-  font: inherit;
-  padding: 6px 9px 6px 6px;
-  text-align: left;
   animation: pl-sequence-in var(--pl-motion-base) var(--pl-ease-soft) both;
   transition:
     border-color var(--pl-motion-fast) var(--pl-ease),
     background-color var(--pl-motion-fast) var(--pl-ease),
+    box-shadow var(--pl-motion-fast) var(--pl-ease),
     transform var(--pl-motion-fast) var(--pl-ease);
+}
+
+.shooting-achievement-card::before {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--achievement-tone);
+  content: '';
+  opacity: 0.55;
+  pointer-events: none;
 }
 
 .shooting-achievement-card--record {
   --achievement-tone: var(--pl-warning);
+  --achievement-border: color-mix(in srgb, var(--pl-warning) 24%, transparent);
+  --achievement-glow: rgba(255, 202, 97, 0.13);
+}
 
-  border-color: color-mix(in srgb, var(--pl-warning) 24%, transparent);
-  background:
-    linear-gradient(90deg, rgba(255, 202, 97, 0.13), transparent 54%), rgba(255, 255, 255, 0.012);
+/* RPG 四级稀有度：一级金 / 二级紫 / 近危蓝 / 常规白 */
+.shooting-achievement-card--rarity-gold {
+  --achievement-tone: #f5bc42;
+  --achievement-border: rgba(245, 188, 66, 0.44);
+  --achievement-glow: rgba(245, 188, 66, 0.22);
+  --achievement-shadow:
+    inset 0 1px 0 rgba(255, 224, 140, 0.16), 0 0 18px rgba(245, 188, 66, 0.12);
+}
+
+.shooting-achievement-card--rarity-gold::before {
+  opacity: 0.95;
+}
+
+.shooting-achievement-card--rarity-purple {
+  --achievement-tone: #b580ff;
+  --achievement-border: rgba(181, 128, 255, 0.4);
+  --achievement-glow: rgba(181, 128, 255, 0.2);
+  --achievement-shadow:
+    inset 0 1px 0 rgba(215, 184, 255, 0.14), 0 0 16px rgba(181, 128, 255, 0.11);
+}
+
+.shooting-achievement-card--rarity-purple::before {
+  opacity: 0.9;
+}
+
+.shooting-achievement-card--rarity-blue {
+  --achievement-tone: #5bb4ff;
+  --achievement-border: rgba(91, 180, 255, 0.36);
+  --achievement-glow: rgba(91, 180, 255, 0.18);
+  --achievement-shadow:
+    inset 0 1px 0 rgba(160, 214, 255, 0.12), 0 0 14px rgba(91, 180, 255, 0.09);
+}
+
+.shooting-achievement-card--rarity-blue::before {
+  opacity: 0.85;
+}
+
+.shooting-achievement-card--rarity-white {
+  --achievement-tone: #dce4f0;
+  --achievement-border: rgba(220, 228, 240, 0.22);
+  --achievement-glow: rgba(220, 228, 240, 0.09);
+  --achievement-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.shooting-achievement-card--rarity-white::before {
+  opacity: 0.55;
 }
 
 .shooting-achievement-card:hover {
-  border-color: color-mix(in srgb, var(--achievement-tone) 40%, transparent);
-  background-color: rgba(255, 255, 255, 0.026);
+  border-color: color-mix(in srgb, var(--achievement-tone) 62%, transparent);
+  background-color: rgba(255, 255, 255, 0.028);
   transform: translateY(-1px);
 }
 
-.shooting-achievement-card:focus-visible {
-  border-color: color-mix(in srgb, var(--achievement-tone) 58%, transparent);
-  outline: 2px solid color-mix(in srgb, var(--achievement-tone) 28%, transparent);
-  outline-offset: 2px;
+.shooting-achievement-card--filtered {
+  border-color: color-mix(in srgb, var(--achievement-tone) 82%, white);
+  background-color: color-mix(in srgb, var(--achievement-tone) 11%, rgba(255, 255, 255, 0.02));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--achievement-tone) 48%, transparent),
+    0 0 20px color-mix(in srgb, var(--achievement-tone) 20%, transparent);
+}
+
+.shooting-achievement-card__main {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: 42px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 6px 8px 6px 9px;
+  text-align: left;
+}
+
+.shooting-achievement-card__main:focus-visible,
+.shooting-achievement-card__info:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--achievement-tone) 65%, transparent);
+  outline-offset: -2px;
+}
+
+.shooting-achievement-card__info {
+  display: inline-grid;
+  place-items: center;
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, var(--achievement-tone) 18%, var(--pl-border-0));
+  background: rgba(255, 255, 255, 0.014);
+  color: var(--pl-fg-3);
+  cursor: pointer;
+  padding: 0;
+  transition:
+    background-color var(--pl-motion-fast) var(--pl-ease),
+    color var(--pl-motion-fast) var(--pl-ease);
+}
+
+.shooting-achievement-card__info:hover {
+  background: color-mix(in srgb, var(--achievement-tone) 16%, transparent);
+  color: var(--achievement-tone);
 }
 
 .shooting-achievement-card__photo {
@@ -4241,19 +4396,19 @@ button:disabled {
   height: 42px;
   place-items: center;
   overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--achievement-tone) 28%, transparent);
+  border: 1px solid color-mix(in srgb, var(--achievement-tone) 36%, transparent);
   border-radius: 8px;
   background:
     radial-gradient(
       circle at 50% 18%,
-      color-mix(in srgb, var(--achievement-tone) 18%, transparent),
+      color-mix(in srgb, var(--achievement-tone) 20%, transparent),
       transparent 48%
     ),
     rgba(255, 255, 255, 0.035);
   color: var(--achievement-tone);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.08),
-    0 0 18px color-mix(in srgb, var(--achievement-tone) 10%, transparent);
+    0 0 18px color-mix(in srgb, var(--achievement-tone) 14%, transparent);
 }
 
 .shooting-achievement-card__photo > * {
@@ -4303,6 +4458,13 @@ button:disabled {
   gap: 3px;
 }
 
+.shooting-achievement-card__title-row {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+}
+
 .shooting-achievement-card strong {
   overflow: hidden;
   color: var(--pl-fg-0);
@@ -4312,7 +4474,53 @@ button:disabled {
   white-space: nowrap;
 }
 
-.shooting-achievement-card__body span {
+.shooting-rarity-badge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  font-family: var(--pl-font-data);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  line-height: 1;
+  padding: 2px 5px;
+  white-space: nowrap;
+}
+
+.shooting-rarity-badge--gold {
+  border-color: rgba(245, 188, 66, 0.48);
+  background: rgba(245, 188, 66, 0.18);
+  color: #ffd875;
+}
+
+.shooting-rarity-badge--purple {
+  border-color: rgba(181, 128, 255, 0.44);
+  background: rgba(181, 128, 255, 0.18);
+  color: #d9b8ff;
+}
+
+.shooting-rarity-badge--blue {
+  border-color: rgba(91, 180, 255, 0.4);
+  background: rgba(91, 180, 255, 0.16);
+  color: #9dd4ff;
+}
+
+.shooting-rarity-badge--white {
+  border-color: rgba(220, 228, 240, 0.26);
+  background: rgba(220, 228, 240, 0.1);
+  color: #e4eaf4;
+}
+
+.shooting-achievement-card__meta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+}
+
+.shooting-achievement-card__meta > span {
   overflow: hidden;
   color: var(--pl-fg-3);
   font-family: var(--pl-font-data);
@@ -4321,11 +4529,28 @@ button:disabled {
   white-space: nowrap;
 }
 
+.shooting-achievement-card__filter-tag {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 3px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--achievement-tone) 22%, transparent);
+  color: var(--achievement-tone);
+  font-family: var(--pl-font-data);
+  font-size: 9px;
+  font-style: normal;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 5px;
+  white-space: nowrap;
+}
+
 .shooting-achievement-card__score {
   display: grid;
   justify-items: end;
   gap: 2px;
-  min-width: 42px;
+  min-width: 38px;
 }
 
 .shooting-achievement-card__score small {
@@ -4342,7 +4567,7 @@ button:disabled {
 .shooting-achievement-card b {
   color: var(--pl-fg-0);
   font-family: var(--pl-font-display);
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 650;
 }
 
@@ -6135,6 +6360,50 @@ button:disabled {
 .species-detail-popover__facts b {
   color: var(--pl-fg-1);
   font-weight: 600;
+}
+
+.species-detail-popover__facts .species-detail-popover__tier {
+  font-weight: 600;
+}
+
+.species-detail-popover__facts .species-detail-popover__tier--gold {
+  border-color: rgba(245, 188, 66, 0.48);
+  background: rgba(245, 188, 66, 0.16);
+  color: #f5bc42;
+}
+
+.species-detail-popover__facts .species-detail-popover__tier--gold b {
+  color: #ffe08a;
+}
+
+.species-detail-popover__facts .species-detail-popover__tier--purple {
+  border-color: rgba(181, 128, 255, 0.44);
+  background: rgba(181, 128, 255, 0.16);
+  color: #c194ff;
+}
+
+.species-detail-popover__facts .species-detail-popover__tier--purple b {
+  color: #e4ceff;
+}
+
+.species-detail-popover__facts .species-detail-popover__tier--blue {
+  border-color: rgba(91, 180, 255, 0.4);
+  background: rgba(91, 180, 255, 0.15);
+  color: #7cc5ff;
+}
+
+.species-detail-popover__facts .species-detail-popover__tier--blue b {
+  color: #bce0ff;
+}
+
+.species-detail-popover__facts .species-detail-popover__tier--white {
+  border-color: rgba(220, 228, 240, 0.28);
+  background: rgba(220, 228, 240, 0.09);
+  color: #cdd7e6;
+}
+
+.species-detail-popover__facts .species-detail-popover__tier--white b {
+  color: #eef2f8;
 }
 
 .species-detail-popover__narrative {

@@ -10,11 +10,14 @@
 
 import {
   BadgePlus,
+  BookOpenText,
   Brush,
   CalendarDays,
   Camera,
   Check,
   Clock3,
+  Filter,
+  LoaderCircle,
   Sparkles,
   TrendingUp,
   Trophy,
@@ -49,6 +52,12 @@ import {
   tileSpeciesSourceBadge,
 } from '@/lib/photo-display'
 import { speciesArtworkAssetUrl } from '@/lib/species-artwork'
+import {
+  resolveSpeciesRarity,
+  speciesProtectionLabelKey,
+  speciesRarityBadgeKey,
+  type ResolvedSpeciesRarity,
+} from '@/lib/species-rarity'
 import { speciesSourceBadge, speciesSourceKind, type DetectionLike } from '@/lib/species-source'
 import { resolveSpeciesCanonicalSci } from '@/lib/species-wiki'
 import { cn } from '@/lib/utils'
@@ -414,6 +423,7 @@ type ShootingSpeciesStat = {
   englishName: string | null
   latinName: string | null
   name: string
+  rarity: ResolvedSpeciesRarity
 }
 
 type ShootingRecordStat = ShootingSpeciesStat & {
@@ -470,6 +480,7 @@ function buildShootingSpeciesStats(photos: PhotoRecord[]): ShootingSpeciesStat[]
         }
         continue
       }
+      const keyLatinName = entry.key.startsWith('sci:') ? entry.key.slice(4) : null
       stats.set(entry.key, {
         key: entry.key,
         bestScore: photo.finalScore,
@@ -478,6 +489,12 @@ function buildShootingSpeciesStats(photos: PhotoRecord[]): ShootingSpeciesStat[]
         englishName: entry.englishName,
         latinName: entry.latinName,
         name: entry.name,
+        rarity: resolveSpeciesRarity({
+          canonicalSci: keyLatinName,
+          englishName: entry.englishName,
+          latinName: entry.latinName,
+          name: entry.name,
+        }),
       })
     }
   }
@@ -545,17 +562,25 @@ function resolveShootingSpeciesImageUrl(item: ShootingSpeciesStat): string | nul
 }
 
 function ShootingAchievementCard({
+  hideScore = false,
   icon,
+  isFiltered = false,
   item,
   meta,
+  onToggleFilter,
   scoreLabel,
+  showRarity = false,
   t,
   tone,
 }: {
+  hideScore?: boolean
   icon: ReactNode
+  isFiltered?: boolean
   item: ShootingSpeciesStat
   meta: string
+  onToggleFilter?: (speciesKey: string) => void
   scoreLabel: string
+  showRarity?: boolean
   t: ReturnType<typeof useTranslation>['t']
   tone: 'new' | 'record'
 }) {
@@ -567,43 +592,118 @@ function ShootingAchievementCard({
     latinName: item.latinName,
     name: item.name,
   }
+  const canFilter = Boolean(onToggleFilter)
+  const rarity = showRarity ? item.rarity : null
+  const protectionLabel = rarity ? t(speciesProtectionLabelKey(rarity.group)) : null
 
   useEffect(() => {
     setImageFailed(false)
   }, [imageUrl])
 
+  const handlePrimaryClick = () => {
+    if (onToggleFilter) {
+      onToggleFilter(item.key)
+      return
+    }
+    setDetailOpen(true)
+  }
+
   return (
     <>
-      <button
-        aria-label={t('speciesDetail.dialogLabel', { species: item.name })}
-        className={cn('shooting-achievement-card', `shooting-achievement-card--${tone}`)}
-        onClick={() => setDetailOpen(true)}
-        title={t('speciesDetail.tooltip')}
-        type="button"
+      <div
+        className={cn(
+          'shooting-achievement-card',
+          `shooting-achievement-card--${tone}`,
+          rarity && `shooting-achievement-card--rarity-${rarity.tier}`,
+          isFiltered && 'shooting-achievement-card--filtered',
+        )}
+        data-protection-group={rarity?.group}
+        data-rarity-tier={rarity?.tier}
+        data-species-key={item.key}
+        data-testid={
+          tone === 'new' ? 'shooting-new-species-card' : 'shooting-record-species-card'
+        }
       >
-        <span className="shooting-achievement-card__photo" aria-hidden="true">
-          {imageUrl ? (
-            <img
-              alt=""
-              className={imageFailed ? 'is-hidden' : undefined}
-              loading="lazy"
-              onError={() => setImageFailed(true)}
-              src={imageUrl}
-            />
+        <button
+          aria-label={
+            canFilter
+              ? isFiltered
+                ? t('selection.report.clearSpeciesFilterAria', { species: item.name })
+                : t('selection.report.filterBySpeciesAria', { species: item.name })
+              : t('speciesDetail.dialogLabel', { species: item.name })
+          }
+          aria-pressed={canFilter ? isFiltered : undefined}
+          className="shooting-achievement-card__main"
+          data-testid="shooting-achievement-filter-button"
+          onClick={handlePrimaryClick}
+          title={
+            canFilter
+              ? isFiltered
+                ? t('selection.report.clearSpeciesFilterHint')
+                : protectionLabel
+                  ? `${protectionLabel} · ${t('selection.report.filterBySpeciesHint')}`
+                  : t('selection.report.filterBySpeciesHint')
+              : t('speciesDetail.tooltip')
+          }
+          type="button"
+        >
+          <span className="shooting-achievement-card__photo" aria-hidden="true">
+            {imageUrl ? (
+              <img
+                alt=""
+                className={imageFailed ? 'is-hidden' : undefined}
+                loading="lazy"
+                onError={() => setImageFailed(true)}
+                src={imageUrl}
+              />
+            ) : null}
+            {!imageUrl || imageFailed ? (
+              <span className="shooting-achievement-card__photo-fallback">{icon}</span>
+            ) : null}
+          </span>
+          <span className="shooting-achievement-card__body">
+            <span className="shooting-achievement-card__title-row">
+              <strong>{item.name}</strong>
+              {rarity ? (
+                <span
+                  className={cn(
+                    'shooting-rarity-badge',
+                    `shooting-rarity-badge--${rarity.tier}`,
+                  )}
+                  data-testid="shooting-rarity-badge"
+                >
+                  {t(speciesRarityBadgeKey(rarity.group))}
+                </span>
+              ) : null}
+            </span>
+            <span className="shooting-achievement-card__meta">
+              {isFiltered ? (
+                <em className="shooting-achievement-card__filter-tag">
+                  <Filter className="h-2.5 w-2.5" aria-hidden="true" />
+                  {t('selection.report.filteringActive')}
+                </em>
+              ) : null}
+              <span>{meta}</span>
+            </span>
+          </span>
+          {!hideScore ? (
+            <span className="shooting-achievement-card__score">
+              <small>{scoreLabel}</small>
+              <b>{formatScore(item.bestScore)}</b>
+            </span>
           ) : null}
-          {!imageUrl || imageFailed ? (
-            <span className="shooting-achievement-card__photo-fallback">{icon}</span>
-          ) : null}
-        </span>
-        <span className="shooting-achievement-card__body">
-          <strong>{item.name}</strong>
-          <span>{meta}</span>
-        </span>
-        <span className="shooting-achievement-card__score">
-          <small>{scoreLabel}</small>
-          <b>{formatScore(item.bestScore)}</b>
-        </span>
-      </button>
+        </button>
+        <button
+          aria-label={t('speciesDetail.dialogLabel', { species: item.name })}
+          className="shooting-achievement-card__info"
+          data-testid="shooting-achievement-info-button"
+          onClick={() => setDetailOpen(true)}
+          title={t('speciesDetail.tooltip')}
+          type="button"
+        >
+          <BookOpenText className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </div>
       {detailOpen
         ? createPortal(
             <SpeciesInfoPopover
@@ -619,22 +719,31 @@ function ShootingAchievementCard({
 }
 
 function ShootingReportPanel({
+  activeSpeciesKeys = [],
   allPhotos,
   folder,
   groups,
+  isAnalyzing = false,
+  onClearSpeciesFilter,
+  onToggleSpeciesFilter,
   photos,
   summary,
   t,
 }: {
+  activeSpeciesKeys?: string[]
   allPhotos: PhotoRecord[]
   folder: FolderRecord
   groups: PhotoGroupRecord[]
+  isAnalyzing?: boolean
+  onClearSpeciesFilter?: () => void
+  onToggleSpeciesFilter?: (speciesKey: string) => void
   photos: PhotoRecord[]
   summary: FolderSummary
   t: ReturnType<typeof useTranslation>['t']
 }) {
   const speciesStats = useMemo(() => buildShootingSpeciesStats(photos), [photos])
   const averageScore = useMemo(() => averageScoreForPhotos(photos), [photos])
+  const activeSpeciesKeySet = useMemo(() => new Set(activeSpeciesKeys), [activeSpeciesKeys])
   const historicalSpeciesKeys = useMemo(() => {
     const keys = new Set<string>()
     for (const photo of allPhotos) {
@@ -644,7 +753,14 @@ function ShootingReportPanel({
     return keys
   }, [allPhotos, folder.id])
   const newSpeciesStats = useMemo(() => {
-    return speciesStats.filter((item) => !historicalSpeciesKeys.has(item.key)).slice(0, 6)
+    return speciesStats
+      .filter((item) => !historicalSpeciesKeys.has(item.key))
+      .toSorted((left, right) => {
+        if (left.rarity.rank !== right.rarity.rank) return left.rarity.rank - right.rarity.rank
+        if (right.count !== left.count) return right.count - left.count
+        return (right.bestScore ?? -1) - (left.bestScore ?? -1)
+      })
+      .slice(0, 6)
   }, [historicalSpeciesKeys, speciesStats])
   const refreshedStats = useMemo<ShootingRecordStat[]>(() => {
     const previousBest = bestScoreBySpeciesForPhotos(
@@ -672,7 +788,12 @@ function ShootingReportPanel({
   const keepCount =
     summary.gradeCounts.select + summary.gradeCounts.usable + summary.gradeCounts.record
   const dateRange = useMemo(() => formatShootingReportDateRange(photos, t), [photos, t])
+  const hasActiveNewSpeciesFilter = useMemo(
+    () => newSpeciesStats.some((item) => activeSpeciesKeySet.has(item.key)),
+    [activeSpeciesKeySet, newSpeciesStats],
+  )
   const reportText = useMemo(() => {
+    if (isAnalyzing) return t('selection.report.analyzingSummary')
     if (photos.length === 0) return t('selection.report.emptySummary')
     const base = t('selection.report.summary', {
       average: formatScore(averageScore),
@@ -700,6 +821,7 @@ function ShootingReportPanel({
   }, [
     averageScore,
     dateRange.display,
+    isAnalyzing,
     keepCount,
     newSpeciesStats.length,
     photos.length,
@@ -714,65 +836,106 @@ function ShootingReportPanel({
         <div>
           <SectionLabel label={t('selection.report.label')} />
           <h2>{t('selection.report.title')}</h2>
-          <p title={dateRange.tooltip}>{reportText}</p>
+          <p title={isAnalyzing ? undefined : dateRange.tooltip}>{reportText}</p>
         </div>
         <span className="shooting-report__hero-icon">
-          <Trophy className="h-5 w-5" />
+          {isAnalyzing ? (
+            <LoaderCircle className="h-5 w-5 animate-spin" aria-hidden="true" />
+          ) : (
+            <Trophy className="h-5 w-5" aria-hidden="true" />
+          )}
         </span>
       </div>
 
-      <div className="shooting-report__metrics">
-        <ShootingReportMetric
-          icon={<CalendarDays className="h-3.5 w-3.5" />}
-          label={t('selection.report.shootingWindow')}
-          title={dateRange.tooltip}
-          value={dateRange.display}
-        />
-        <ShootingReportMetric
-          icon={<Camera className="h-3.5 w-3.5" />}
-          label={t('selection.report.photoCount')}
-          value={t('selection.report.photoCountValue', { count: photos.length })}
-        />
-        <ShootingReportMetric
-          icon={<Sparkles className="h-3.5 w-3.5" />}
-          label={t('selection.report.averageScore')}
-          value={formatScore(averageScore)}
-        />
-        <ShootingReportMetric
-          icon={<Check className="h-3.5 w-3.5" />}
-          label={t('selection.report.keepFrames')}
-          value={t('selection.report.photoCountValue', { count: keepCount })}
-        />
-      </div>
+      {isAnalyzing ? (
+        <div
+          className="shooting-report__analyzing"
+          data-testid="shooting-report-analyzing"
+          role="status"
+          aria-live="polite"
+        >
+          <strong>{t('selection.report.analyzingTitle')}</strong>
+          <p>{t('selection.report.analyzingHint')}</p>
+        </div>
+      ) : (
+        <div className="shooting-report__metrics" data-testid="shooting-report-metrics">
+          <ShootingReportMetric
+            icon={<CalendarDays className="h-3.5 w-3.5" />}
+            label={t('selection.report.shootingWindow')}
+            title={dateRange.tooltip}
+            value={dateRange.display}
+          />
+          <ShootingReportMetric
+            icon={<Camera className="h-3.5 w-3.5" />}
+            label={t('selection.report.photoCount')}
+            value={t('selection.report.photoCountValue', { count: photos.length })}
+          />
+          <ShootingReportMetric
+            icon={<Sparkles className="h-3.5 w-3.5" />}
+            label={t('selection.report.averageScore')}
+            value={formatScore(averageScore)}
+          />
+          <ShootingReportMetric
+            icon={<Check className="h-3.5 w-3.5" />}
+            label={t('selection.report.keepFrames')}
+            value={t('selection.report.photoCountValue', { count: keepCount })}
+          />
+        </div>
+      )}
 
       <div className="shooting-report__section shooting-report__section--new">
         <div className="shooting-report__section-head">
           <BadgePlus className="h-4 w-4" />
           <h3>{t('selection.report.newSpecies')}</h3>
+          {hasActiveNewSpeciesFilter && onClearSpeciesFilter ? (
+            <button
+              className="shooting-report__clear-filter"
+              onClick={onClearSpeciesFilter}
+              type="button"
+            >
+              {t('selection.report.clearSpeciesFilter')}
+            </button>
+          ) : newSpeciesStats.length > 0 && onToggleSpeciesFilter ? (
+            <span className="shooting-report__section-hint">
+              {t('selection.report.newSpeciesInteractionHint')}
+            </span>
+          ) : null}
         </div>
         {newSpeciesStats.length > 0 ? (
           <div className="shooting-achievement-list">
             {newSpeciesStats.map((item) => (
               <ShootingAchievementCard
+                hideScore={isAnalyzing}
                 icon={<Sparkles className="h-4 w-4" />}
+                isFiltered={activeSpeciesKeySet.has(item.key)}
                 item={item}
                 key={item.key}
-                meta={t('selection.report.speciesAchievementMeta', {
-                  count: item.count,
-                  file: item.bestPhoto?.fileName ?? '--',
-                })}
+                meta={
+                  isAnalyzing
+                    ? (item.latinName ?? t('selection.report.analyzingSpeciesMeta'))
+                    : t('selection.report.speciesAchievementMeta', {
+                        count: item.count,
+                        file: item.bestPhoto?.fileName ?? '--',
+                      })
+                }
+                onToggleFilter={onToggleSpeciesFilter}
                 scoreLabel={t('selection.report.highestScore')}
+                showRarity
                 t={t}
                 tone="new"
               />
             ))}
           </div>
         ) : (
-          <p>{t('selection.report.noNewSpecies')}</p>
+          <p>
+            {isAnalyzing
+              ? t('selection.report.analyzingNoNewSpecies')
+              : t('selection.report.noNewSpecies')}
+          </p>
         )}
       </div>
 
-      {refreshedStats.length > 0 ? (
+      {!isAnalyzing && refreshedStats.length > 0 ? (
         <div className="shooting-report__section shooting-report__section--record">
           <div className="shooting-report__section-head">
             <TrendingUp className="h-4 w-4" />
@@ -782,12 +945,14 @@ function ShootingReportPanel({
             {refreshedStats.map((item) => (
               <ShootingAchievementCard
                 icon={<Trophy className="h-4 w-4" />}
+                isFiltered={activeSpeciesKeySet.has(item.key)}
                 item={item}
                 key={item.key}
                 meta={t('selection.report.refreshedSpeciesMeta', {
                   delta: `+${(item.deltaScore * 100).toFixed(1)}`,
                   previous: formatScore(item.previousBestScore),
                 })}
+                onToggleFilter={onToggleSpeciesFilter}
                 scoreLabel={t('selection.report.newHighScore')}
                 t={t}
                 tone="record"
@@ -797,36 +962,46 @@ function ShootingReportPanel({
         </div>
       ) : null}
 
-      <div className="shooting-report__footnote">
-        {t('selection.report.contextLine', {
-          scenes: groups.length,
-          species: speciesStats.length,
-        })}
-      </div>
+      {!isAnalyzing ? (
+        <div className="shooting-report__footnote" data-testid="shooting-report-footnote">
+          {t('selection.report.contextLine', {
+            scenes: groups.length,
+            species: speciesStats.length,
+          })}
+        </div>
+      ) : null}
     </div>
   )
 }
 
 export function InspectorPanel({
+  activeSpeciesKeys = [],
   allPhotos,
   folder,
   folderGroups,
   folderPhotos,
   folderSummary,
+  isAnalyzing = false,
+  onClearSpeciesFilter,
   onOpenReview,
   onSetDecision,
+  onToggleSpeciesFilter,
   photo,
   setFocusedPhotoId,
   sourceMissing,
   t,
 }: {
+  activeSpeciesKeys?: string[]
   allPhotos: PhotoRecord[]
   folder: FolderRecord
   folderGroups: PhotoGroupRecord[]
   folderPhotos: PhotoRecord[]
   folderSummary: FolderSummary
+  isAnalyzing?: boolean
+  onClearSpeciesFilter?: () => void
   onOpenReview: (photoId: string) => void
   onSetDecision: (photoId: string, decision: SelectionDecision) => void
+  onToggleSpeciesFilter?: (speciesKey: string) => void
   photo: PhotoRecord | null
   setFocusedPhotoId: (photoId: string | null) => void
   sourceMissing: boolean
@@ -908,9 +1083,13 @@ export function InspectorPanel({
         </div>
       ) : (
         <ShootingReportPanel
+          activeSpeciesKeys={activeSpeciesKeys}
           allPhotos={allPhotos}
           folder={folder}
           groups={folderGroups}
+          isAnalyzing={isAnalyzing}
+          onClearSpeciesFilter={onClearSpeciesFilter}
+          onToggleSpeciesFilter={onToggleSpeciesFilter}
           photos={folderPhotos}
           summary={folderSummary}
           t={t}
