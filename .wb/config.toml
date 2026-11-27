@@ -2,6 +2,7 @@
 python_version = "3.11"
 uv_extras = ["dev"]
 pytest_config = "pyproject.toml"
+pytest_plugins = ["pytest_asyncio.plugin"]
 ruff_config = "pyproject.toml"
 pyright_config = "pyproject.toml"
 test_globs = ["tests/engine/**/*.py"]
