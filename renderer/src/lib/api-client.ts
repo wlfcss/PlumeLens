@@ -377,11 +377,19 @@ export interface AfOverlay {
   point_count?: number
 }
 
+export type SharpnessSource = 'eye' | 'head' | 'none'
+
 export interface BestDetection {
   index: number
   bbox: BBox
   pose: PoseDetail | null
-  quality: { clipiqa: number; hyperiqa: number; combined: number } | null
+  quality: {
+    clipiqa: number
+    hyperiqa: number
+    combined: number
+    eye_sharpness?: number
+  } | null
+  sharpness_source?: SharpnessSource | null
   species: string | null
   species_latin: string | null
   species_english?: string | null

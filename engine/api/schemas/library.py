@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from enum import StrEnum
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, Field, PrivateAttr, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 # 共用 species_source union：避免 typo 静默通过（schema audit C 修复）
 SpeciesSource = Literal[
@@ -17,6 +17,7 @@ SpeciesSource = Literal[
     "group_consensus",
     "conflict",
 ]
+SharpnessSource = Literal["eye", "head", "none"]
 
 
 def _empty_species_candidates() -> list[dict[str, Any]]:
@@ -153,6 +154,7 @@ class DetectionIdentity(BaseModel):
     index: int = 0
     bbox: BBox
     quality: dict[str, float] | None = None
+    sharpness_source: SharpnessSource | None = None
     species: str | None = None
     species_latin: str | None = None
     species_english: str | None = None
@@ -162,6 +164,24 @@ class DetectionIdentity(BaseModel):
     # 的 _compute_detection_species_source）。photo-level species_source 由 best
     # detection 的 species_source 决定。
     species_source: SpeciesSource = "none"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _extract_sharpness_source(cls, value: object) -> object:
+        if not isinstance(value, Mapping):
+            return value
+        raw = cast("Mapping[object, object]", value)
+        if raw.get("sharpness_source") is not None:
+            return raw
+        quality = raw.get("quality")
+        if not isinstance(quality, Mapping):
+            return raw
+        raw_source = cast("Mapping[object, object]", quality).get("sharpness_source")
+        if raw_source in ("eye", "head", "none"):
+            data = dict(raw)
+            data["sharpness_source"] = raw_source
+            return data
+        return raw
 
     @field_validator("quality", mode="before")
     @classmethod

@@ -16,7 +16,7 @@ from engine.pipeline.models import (
     QualityScores,
     SpeciesCandidate,
 )
-from engine.services import library_projection
+from engine.services import library_projection, library_summary
 
 
 @pytest.mark.parametrize("batch_size", [1, 2, 3, 7])
@@ -185,3 +185,146 @@ def test_v11_quality_survives_library_projection_and_archive_detail() -> None:
             assert bird.species_latin == species.canonical_sci
             assert bird.quality == expected
             assert all(type(value) is float for value in bird.quality.values())
+
+
+def test_v11_sharpness_source_is_projected_and_compact_streamed_while_legacy_defaults_none() -> (
+    None
+):
+    species = SpeciesCandidate(
+        canonical_sci="Egretta garzetta",
+        canonical_zh="白鹭",
+        canonical_en="Little Egret",
+        confidence=0.9,
+        recognition_state="recognized",
+    )
+    iqa_scores = {"clipiqa": 0.8, "hyperiqa": 0.6, "combined": 0.68}
+    detections = [
+        BirdAnalysis(
+            bbox=BoundingBox(x1=0, y1=0, x2=20, y2=20, confidence=0.95),
+            quality=QualityScores(**iqa_scores, eye_sharpness=0.82, sharpness_source="eye"),
+            grade=QualityGrade.SELECT,
+            species=species.canonical_zh,
+            species_candidates=[species],
+        ),
+        BirdAnalysis(
+            bbox=BoundingBox(x1=30, y1=0, x2=50, y2=20, confidence=0.88),
+            quality=QualityScores(**iqa_scores, eye_sharpness=0.51, sharpness_source="head"),
+            grade=QualityGrade.USABLE,
+            species=species.canonical_zh,
+            species_candidates=[species],
+        ),
+        BirdAnalysis(
+            bbox=BoundingBox(x1=60, y1=0, x2=80, y2=20, confidence=0.75),
+            quality=QualityScores(**iqa_scores, eye_sharpness=None, sharpness_source="none"),
+            grade=QualityGrade.RECORD,
+            species=species.canonical_zh,
+            species_candidates=[species],
+        ),
+    ]
+    v11_result = PipelineResult(
+        photo_id="v11-bird",
+        detections=detections,
+        best=detections[0],
+        bird_count=len(detections),
+        pipeline_version="v2-sharpness",
+        duration_ms=10.0,
+    )
+    base_row: dict[str, object] = dict.fromkeys(
+        (
+            "format",
+            "width",
+            "height",
+            "thumb_grid",
+            "thumb_preview",
+            "file_mtime",
+            "exif_json",
+            "file_hash",
+            "scene_id",
+            "companion_path",
+            "companion_format",
+            "companion_size",
+            "country",
+            "province",
+            "city",
+            "district",
+            "place",
+            "decision",
+            "task_status",
+            "task_error",
+        )
+    )
+    v11_row = {
+        **base_row,
+        "id": v11_result.photo_id,
+        "file_path": "/photos/v11.jpg",
+        "file_name": "v11.jpg",
+        "created_at": "2026-11-27",
+        "input_revision": 0,
+        "pipeline_version": v11_result.pipeline_version,
+        "grade": QualityGrade.SELECT.value,
+        "quality_score": 0.68,
+        "bird_count": len(detections),
+        "species": None,
+        "result_json": v11_result.model_dump_json(),
+    }
+    legacy_payload = json.loads(v11_result.model_dump_json())
+    legacy_det = legacy_payload["detections"][0]
+    legacy_det["quality"].pop("sharpness_source", None)
+    legacy_det["quality"].pop("eye_sharpness", None)
+    legacy_payload["detections"] = [legacy_det]
+    legacy_payload["best"] = legacy_det
+    legacy_payload["bird_count"] = 1
+    legacy_row = {
+        **base_row,
+        "id": "v10-bird",
+        "file_path": "/photos/v10.jpg",
+        "file_name": "v10.jpg",
+        "created_at": "2026-11-26",
+        "input_revision": 0,
+        "pipeline_version": "v2-legacy",
+        "grade": QualityGrade.USABLE.value,
+        "quality_score": 0.68,
+        "bird_count": 1,
+        "species": None,
+        "result_json": json.dumps(legacy_payload),
+    }
+
+    raw_v11_dets = json.loads(str(v11_row["result_json"]))["detections"]
+    archived = [
+        archive._build_detection_detail(i, detection, None, is_best=i == 0)
+        for i, detection in enumerate(raw_v11_dets)
+    ]
+    assert [bird.sharpness_source for bird in archived] == ["eye", "head", "none"]
+
+    for summary in (True, False):
+        projected = library_projection.project_library_photos(
+            [v11_row, legacy_row], [v11_row, legacy_row], {}, summary=summary
+        )
+        v11_photo, legacy_photo = projected
+        assert v11_photo.best_detection is not None
+        assert v11_photo.best_detection.sharpness_source == "eye"
+        assert v11_photo.detections is not None
+        assert [bird.sharpness_source for bird in v11_photo.detections] == ["eye", "head", "none"]
+        assert legacy_photo.best_detection is not None
+        assert legacy_photo.best_detection.sharpness_source is None
+        assert legacy_photo.detections is not None
+        assert [bird.sharpness_source for bird in legacy_photo.detections] == [None]
+
+        if summary:
+            assert isinstance(v11_photo, PhotoSummary)
+            assert isinstance(legacy_photo, PhotoSummary)
+            compact_v11 = json.loads(
+                library_summary.dump_compact_summary_row(v11_photo, "/photos/")
+            )
+            assert [d["sharpness_source"] for d in compact_v11["detections"]] == [
+                "eye",
+                "head",
+                "none",
+            ]
+            assert compact_v11["detections"][0]["quality"]["eye_sharpness"] == 0.82
+            assert "eye_sharpness" not in compact_v11["detections"][2]["quality"]
+
+            compact_legacy = json.loads(
+                library_summary.dump_compact_summary_row(legacy_photo, "/photos/")
+            )
+            assert "sharpness_source" not in compact_legacy["detections"][0]

@@ -51,6 +51,7 @@ import {
   gradeTone,
   tileSpeciesSourceBadge,
 } from '@/lib/photo-display'
+import { formatLocalSharpnessDisplay } from '@/lib/local-sharpness'
 import { speciesArtworkAssetUrl } from '@/lib/species-artwork'
 import {
   resolveSpeciesRarity,
@@ -394,6 +395,8 @@ function InspectorSubjectSection({
 }) {
   const pose = bestDetection?.pose ?? photo.bestPose ?? null
   const focusTags = photo.problemTags.slice(0, 2)
+  const hasBirdSubject = Boolean(bestDetection || photo.bestBbox || photo.birdCount > 0)
+  const sharpness = hasBirdSubject ? formatLocalSharpnessDisplay(photo, bestDetection, t) : null
 
   return (
     <InspectorSummaryCard title={t('selection.inspector.subjectSection')}>
@@ -403,6 +406,19 @@ function InspectorSubjectSection({
           <span>{formatInspectorVisibilitySummary(pose, t)}</span>
           {pose?.posture_confidence ? <em>{confidenceLabel(pose.posture_confidence)}</em> : null}
         </div>
+        {sharpness ? (
+          <div
+            className={cn(
+              'inspector-subject__sharpness',
+              `inspector-subject__sharpness--${sharpness.tone}`,
+            )}
+            data-sharpness-state={sharpness.state}
+            data-testid="inspector-local-sharpness"
+          >
+            <span>{t('selection.metrics.localSharpness')}</span>
+            <strong>{sharpness.summaryText}</strong>
+          </div>
+        ) : null}
         {focusTags.length > 0 ? (
           <div className="inspector-focus-tags">
             {focusTags.map((tag) => (

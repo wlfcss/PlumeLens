@@ -24,11 +24,18 @@ function hydrateCompactPose(raw: Record<string, unknown> | null | undefined) {
 }
 
 function hydrateCompactDetection(raw: Record<string, unknown>, includeIsBest: boolean) {
+  const sharpnessSource =
+    raw.sharpness_source === 'eye' ||
+    raw.sharpness_source === 'head' ||
+    raw.sharpness_source === 'none'
+      ? raw.sharpness_source
+      : null
   const base: Record<string, unknown> = {
     index: typeof raw.index === 'number' ? raw.index : 0,
     bbox: raw.bbox,
     pose: hydrateCompactPose(raw.pose as Record<string, unknown> | null | undefined),
     quality: (raw.quality as Record<string, number> | null | undefined) ?? null,
+    sharpness_source: sharpnessSource,
     species: (raw.species as string | null | undefined) ?? null,
     species_latin: (raw.species_latin as string | null | undefined) ?? null,
     species_english: (raw.species_english as string | null | undefined) ?? null,

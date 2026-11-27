@@ -16,6 +16,7 @@ export type FolderStatus =
 export type PhotoGrade = 'reject' | 'record' | 'usable' | 'select'
 export type SelectionDecision = PhotoGrade | null
 export type AnalysisStatus = 'pending' | 'running' | 'done' | 'failed'
+export type SharpnessSource = 'eye' | 'head' | 'none'
 export type PhotoGroupType = 'burst' | 'scene' | 'time' | 'species'
 export type PoseTagId = 'eye_visible' | 'head_clean' | 'wings_open' | 'perched' | 'multi_bird'
 export type ProblemTagId =
@@ -71,6 +72,9 @@ export interface BirdDetectionRecord {
   // 每个 detection 独立的 pose 信息（多鸟图深度复核时切换鸟会用到）。后端
   // BestDetection.pose / BirdDetectionDetail.pose 的镜像。
   pose?: PoseDetail | null
+  // 每个 detection 独立的头眼局部清晰度信号（alg:v11）。
+  eyeSharpness?: number | null
+  sharpnessSource?: SharpnessSource | null
   speciesName: string | null
   speciesLatinName: string | null
   speciesEnglishName?: string | null
@@ -152,6 +156,8 @@ export interface PhotoRecord {
   semanticScore: number | null
   technicalScore: number | null
   poseScore: number | null
+  eyeSharpness?: number | null
+  sharpnessSource?: SharpnessSource | null
   analysisStatus: AnalysisStatus
   /** 失败原因的语义 code(broken_image / invalid_image / file_missing / timeout / unknown),
    *  前端按 locale 查 i18n 显示。仅在 analysisStatus === 'failed' 时有意义。 */

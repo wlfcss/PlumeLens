@@ -53,6 +53,7 @@ import {
   comparePhotosByScoreDesc,
   rankPhotoInGroup,
 } from '@/lib/photo-grid-helpers'
+import { formatLocalSharpnessDisplay } from '@/lib/local-sharpness'
 import { describePhotoGradeExplanation } from '@/lib/review-grade-explanation'
 import {
   speciesSourceBadge,
@@ -332,6 +333,10 @@ export function ReviewModal({
   const gradeExplanation = useMemo(
     () => describePhotoGradeExplanation(compareTargetPhoto, compareTargetPhoto.bestPose ?? detailPose, t),
     [compareTargetPhoto, detailPose, t],
+  )
+  const detailSharpness = useMemo(
+    () => formatLocalSharpnessDisplay(compareTargetPhoto, detailActiveBird, t),
+    [compareTargetPhoto, detailActiveBird, t],
   )
 
   useEffect(() => {
@@ -963,6 +968,13 @@ export function ReviewModal({
                     />
                   )
                 })()}
+                <CompactKV
+                  label={t('selection.metrics.localSharpness')}
+                  value={detailSharpness.summaryText}
+                  tone={detailSharpness.tone}
+                  testId="review-local-sharpness"
+                  sharpnessState={detailSharpness.state}
+                />
               </>
             ) : null}
 
@@ -1415,13 +1427,27 @@ function CompactKV({
   label,
   value,
   emphasis = false,
+  tone,
+  testId,
+  sharpnessState,
 }: {
   label: string
   value: string
   emphasis?: boolean
+  tone?: 'ok' | 'warn' | 'muted' | 'neutral'
+  testId?: string
+  sharpnessState?: string
 }) {
   return (
-    <div className={cn('compact-kv', emphasis && 'compact-kv--emphasis')}>
+    <div
+      className={cn(
+        'compact-kv',
+        emphasis && 'compact-kv--emphasis',
+        tone && tone !== 'neutral' && `compact-kv--${tone}`,
+      )}
+      data-sharpness-state={sharpnessState}
+      data-testid={testId}
+    >
       <span className="compact-kv__label">{label}</span>
       <span className="compact-kv__value">{value}</span>
     </div>

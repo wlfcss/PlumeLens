@@ -3835,6 +3835,46 @@ button:disabled {
   font-style: normal;
 }
 
+.inspector-subject__sharpness {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--pl-border-0);
+  font-size: 11px;
+}
+
+.inspector-subject__sharpness span {
+  color: var(--pl-fg-3);
+  font-family: var(--pl-font-data);
+  flex-shrink: 0;
+}
+
+.inspector-subject__sharpness strong {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--pl-fg-0);
+  font-family: var(--pl-font-data);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inspector-subject__sharpness--ok strong {
+  color: rgb(110, 230, 178);
+}
+
+.inspector-subject__sharpness--warn strong {
+  color: rgb(220, 130, 130);
+}
+
+.inspector-subject__sharpness--muted strong {
+  color: var(--pl-fg-3);
+  font-weight: 500;
+}
+
 .inspector-focus-tags {
   display: flex;
   min-width: 0;
@@ -8872,6 +8912,19 @@ dialog::backdrop {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.compact-kv--ok .compact-kv__value {
+  color: rgb(110, 230, 178);
+}
+
+.compact-kv--warn .compact-kv__value {
+  color: rgb(220, 130, 130);
+}
+
+.compact-kv--muted .compact-kv__value {
+  color: var(--pl-fg-2, var(--pl-fg-1));
+  opacity: 0.65;
 }
 
 /* GPS 坐标作为可点击链接(Apple Maps) — 与普通 value 视觉一致 + hover 高亮 */

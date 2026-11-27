@@ -331,6 +331,18 @@ function buildPreviewBg(thumbRel: string | null, photoId: string): string {
   return gradientPlaceholder(photoId)
 }
 
+function extractLocalSharpness(
+  detection: Pick<BestDetection, 'quality' | 'sharpness_source'> | null | undefined,
+): { eyeSharpness: number | null; sharpnessSource: 'eye' | 'head' | 'none' | null } {
+  const rawScore = detection?.quality?.eye_sharpness
+  const eyeSharpness =
+    typeof rawScore === 'number' && Number.isFinite(rawScore) ? rawScore : null
+  const rawSource = detection?.sharpness_source
+  const sharpnessSource =
+    rawSource === 'eye' || rawSource === 'head' || rawSource === 'none' ? rawSource : null
+  return { eyeSharpness, sharpnessSource }
+}
+
 export function buildPhotoRecordFromRow(
   row: PhotoRow,
   folderId: string,
@@ -342,6 +354,7 @@ export function buildPhotoRecordFromRow(
   const isAnalyzed = row.pipeline_version !== null
   const best = row.best_detection
   const bestQuality = best?.quality ?? null
+  const bestSharpness = extractLocalSharpness(best)
   const speciesCandidates = buildDetectionCandidates(row, best)
   const finalScore = bestQuality?.combined ?? row.quality_score
 
@@ -390,6 +403,8 @@ export function buildPhotoRecordFromRow(
     semanticScore: bestQuality?.clipiqa ?? row.quality_score,
     technicalScore: bestQuality?.hyperiqa ?? row.quality_score,
     poseScore: null,
+    eyeSharpness: bestSharpness.eyeSharpness,
+    sharpnessSource: bestSharpness.sharpnessSource,
     // 后端 analysis_status 已在 SQL JOIN task_queue 后给出权威映射(done/failed/pending);
     // 老 PhotoRow 没这个字段时回落到 isAnalyzed 派生(向后兼容)。
     analysisStatus: row.analysis_status ?? (isAnalyzed ? 'done' : 'pending'),
@@ -434,6 +449,7 @@ function buildBirdDetections(row: PhotoRow): PhotoRecord['birdDetections'] {
     detections.push({ ...row.best_detection, is_best: true })
   }
   return detections.map((d) => {
+    const sharpness = extractLocalSharpness(d)
     const useConsensus =
       row.species_source === 'group_consensus' &&
       d.is_best &&
@@ -446,6 +462,8 @@ function buildBirdDetections(row: PhotoRow): PhotoRecord['birdDetections'] {
       bbox: d.bbox,
       // detection-level pose（多鸟图深度复核切换鸟时显示对应 detection 的关键点）
       pose: d.pose ?? null,
+      eyeSharpness: sharpness.eyeSharpness,
+      sharpnessSource: sharpness.sharpnessSource,
       speciesName: useConsensus ? row.group_species! : d.species,
       speciesLatinName: useConsensus ? row.group_species_latin! : d.species_latin,
       speciesEnglishName: d.species_english ?? null,

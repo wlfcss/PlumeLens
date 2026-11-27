@@ -410,7 +410,17 @@
       "posture": "姿态",
       "viewAngle": "视角",
       "confidence": "置信",
-      "scene": "场景"
+      "scene": "场景",
+      "localSharpness": "头眼清晰度"
+    },
+    "sharpness": {
+      "valueWithSource": "{{score}} · {{source}}",
+      "source": {
+        "eye": "眼部",
+        "head": "头部回退",
+        "none": "无头眼证据",
+        "unavailable": "未计算"
+      }
     },
     "compact": {
       "summary": "{{total}} 张 · {{bird}} 有鸟",

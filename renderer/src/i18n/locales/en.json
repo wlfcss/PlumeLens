@@ -410,7 +410,17 @@
       "posture": "Posture",
       "viewAngle": "View",
       "confidence": "Confidence",
-      "scene": "Scene"
+      "scene": "Scene",
+      "localSharpness": "Head-eye sharpness"
+    },
+    "sharpness": {
+      "valueWithSource": "{{score}} · {{source}}",
+      "source": {
+        "eye": "Eye",
+        "head": "Head fallback",
+        "none": "No head/eye",
+        "unavailable": "Not computed"
+      }
     },
     "compact": {
       "summary": "{{total}} photos · {{bird}} bird frames",
