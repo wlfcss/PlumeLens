@@ -8,6 +8,7 @@ import hashlib
 import json
 import threading
 import time
+from collections.abc import Sequence
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
@@ -57,6 +58,16 @@ _GRADE_ORDER: dict[str, int] = {
     "usable": 2,
     "select": 3,
 }
+_ALGORITHM_VERSION = b"alg:v10-best-final-grade"
+
+
+def _select_best_detection(detections: Sequence[BirdAnalysis]) -> BirdAnalysis | None:
+    """Rank by final grade, then combined quality, keeping the first exact tie."""
+    return max(
+        detections,
+        key=lambda bird: (_GRADE_ORDER[bird.grade.value], bird.quality.combined),
+        default=None,
+    )
 
 
 # CoreML EP 默认计算单元配置：CPUAndGPU（关 ANE）。
@@ -504,6 +515,7 @@ class PipelineManager:
         h.update(f"iqe:{self._settings.iqa_expand_ratio}".encode())
         h.update(f"iqar:{self._settings.iqa_max_aspect_ratio}".encode())
         # 算法版本:bump 每当评分/降档逻辑变(pose penalty / grading / species 口径)。
+        # v10:多鸟主检测按姿态调整后的评级优先，再比较 IQA 综合分。
         # v9:IQA 综合分权重再次调整为 0.40 CLIPIQA / 0.60 HyperIQA — HyperIQA 技术
         # 质量(锐度/噪声/曝光)略主导,CLIPIQA+ 语义/构图作辅助。比 v8 (0.55/0.45)
         # 更看重像素级清晰度,适合鸟摄"清晰主体 + 良好构图"的双门槛。
@@ -512,7 +524,7 @@ class PipelineManager:
         # posture=flying → +1 档);PoseInfo schema 加 6 关键点 + body/tail/wings + 3 posture。
         # v6:species v4 LoRA/reject 三态,uncertain 不再写入自动物种结论。
         # CLIPIQA/HyperIQA 图内已经做 ImageNet normalization,engine 只传 raw RGB 0-1。
-        h.update(b"alg:v9-iqa-weights-040-060")
+        h.update(_ALGORITHM_VERSION)
         # Pose thresholds (8 项,v2 新增 body/tail/wing)
         h.update(f"pbt:{self._settings.pose_box_threshold}".encode())
         h.update(f"pet:{self._settings.pose_eye_threshold}".encode())
@@ -922,7 +934,7 @@ class PipelineManager:
                 )
             )
 
-        best = max(detections, key=lambda d: d.quality.combined) if detections else None
+        best = _select_best_detection(detections)
         stage_timings = {
             "load_decode": round(t_load_ms, 1),
             "yolo": round(t_yolo_ms, 1),

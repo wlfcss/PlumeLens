@@ -8,8 +8,10 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 from engine.core.config import Settings
-from engine.pipeline.manager import PipelineManager
+from engine.pipeline import manager
+from engine.pipeline.manager import PipelineManager, _select_best_detection
 from engine.pipeline.models import (
+    BirdAnalysis,
     BoundingBox,
     Keypoint,
     PoseInfo,
@@ -36,7 +38,7 @@ def _make_pose(
         right_eye=eye,
         head_visible=head_visible,
         eye_visible=eye_visible,
-        posture=posture,  # type: ignore[arg-type]
+        posture=posture,
     )
 
 
@@ -44,6 +46,142 @@ def _save_image(tmp_path: Path, name: str = "bird.jpg") -> Path:
     path = tmp_path / name
     Image.fromarray(np.full((200, 300, 3), 128, dtype=np.uint8)).save(path, "JPEG")
     return path
+
+
+def _make_detection(grade: QualityGrade, score: float) -> BirdAnalysis:
+    return BirdAnalysis(
+        bbox=BoundingBox(x1=10, y1=10, x2=80, y2=80, confidence=0.9),
+        quality=QualityScores(clipiqa=0.5, hyperiqa=0.5, combined=score),
+        grade=grade,
+    )
+
+
+def test_select_best_detection_empty_and_single() -> None:
+    bird = _make_detection(QualityGrade.REJECT, 0.2)
+    assert _select_best_detection(()) is None
+    assert _select_best_detection((bird,)) is bird
+
+
+@pytest.mark.parametrize(
+    ("higher_grade", "lower_grade"),
+    [
+        (QualityGrade.SELECT, QualityGrade.USABLE),
+        (QualityGrade.USABLE, QualityGrade.RECORD),
+        (QualityGrade.RECORD, QualityGrade.REJECT),
+    ],
+)
+def test_select_best_detection_prefers_grade(
+    higher_grade: QualityGrade, lower_grade: QualityGrade
+) -> None:
+    higher_scored = _make_detection(lower_grade, 0.9)
+    higher_graded = _make_detection(higher_grade, 0.5)
+    assert _select_best_detection([higher_scored, higher_graded]) is higher_graded
+
+
+def test_select_best_detection_prefers_combined_score_and_keeps_first_tie() -> None:
+    lower_scored = _make_detection(QualityGrade.USABLE, 0.6)
+    first = _make_detection(QualityGrade.USABLE, 0.7)
+    second = _make_detection(QualityGrade.USABLE, 0.7)
+    assert _select_best_detection([lower_scored, first, second]) is first
+    assert _select_best_detection([lower_scored, second, first]) is second
+
+
+@pytest.mark.parametrize(
+    ("scores", "poses", "grades", "best_index"),
+    [
+        pytest.param(
+            (0.90, 0.65),
+            (_make_pose(head_visible=False, eye_visible=False), _make_pose()),
+            (QualityGrade.RECORD, QualityGrade.USABLE),
+            1,
+            id="invisible-head-and-eye-downgrade",
+        ),
+        pytest.param(
+            (0.72, 0.65),
+            (_make_pose(), _make_pose(posture="flying")),
+            (QualityGrade.USABLE, QualityGrade.SELECT),
+            1,
+            id="flying-upgrade",
+        ),
+        pytest.param(
+            (0.72, 0.65),
+            (_make_pose(), _make_pose()),
+            (QualityGrade.USABLE, QualityGrade.USABLE),
+            0,
+            id="same-grade",
+        ),
+    ],
+)
+def test_analyze_sync_selects_best_by_pose_adjusted_grade_then_score(
+    tmp_path: Path,
+    scores: tuple[float, float],
+    poses: tuple[PoseInfo, PoseInfo],
+    grades: tuple[QualityGrade, QualityGrade],
+    best_index: int,
+) -> None:
+    pm = PipelineManager(Settings(data_dir=tmp_path))
+    pm._detector = MagicMock()
+    pm._detector.detect.return_value = [
+        BoundingBox(x1=10, y1=10, x2=80, y2=80, confidence=0.9),
+        BoundingBox(x1=120, y1=20, x2=240, y2=160, confidence=0.85),
+    ]
+    pm._assessor = MagicMock()
+    pm._assessor.assess.side_effect = [
+        QualityScores(clipiqa=score, hyperiqa=score, combined=score) for score in scores
+    ]
+    pm._pose = MagicMock()
+    pm._pose.detect.side_effect = poses
+
+    result = pm._analyze_sync(_save_image(tmp_path), photo_id="p-best")
+
+    assert result.bird_count == 2
+    assert tuple(bird.grade for bird in result.detections) == grades
+    assert tuple(bird.quality.combined for bird in result.detections) == scores
+    assert result.best is result.detections[best_index]
+
+
+def test_analyze_sync_single_bird_preserves_adjusted_grade_and_species(tmp_path: Path) -> None:
+    pm = PipelineManager(Settings(data_dir=tmp_path))
+    pm._detector = MagicMock()
+    pm._detector.detect.return_value = [BoundingBox(x1=20, y1=20, x2=150, y2=150, confidence=0.95)]
+    pm._assessor = MagicMock()
+    pm._assessor.assess.return_value = QualityScores(clipiqa=0.65, hyperiqa=0.65, combined=0.65)
+    pm._pose = MagicMock()
+    pm._pose.detect.return_value = _make_pose(posture="flying")
+    pm._species = MagicMock()
+    candidate = SpeciesCandidate(
+        canonical_sci="Alcedo atthis",
+        canonical_zh="普通翠鸟",
+        confidence=0.92,
+        recognition_state="recognized",
+    )
+    pm._species.classify.return_value = [candidate]
+
+    result = pm._analyze_sync(_save_image(tmp_path), photo_id="p-single")
+
+    assert result.bird_count == 1
+    (bird,) = result.detections
+    assert result.best is bird
+    assert bird.grade == QualityGrade.SELECT
+    assert bird.species == "普通翠鸟"
+    assert bird.species_candidates == [candidate]
+
+
+def test_compute_version_changes_with_best_detection_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pm = PipelineManager(Settings(data_dir=tmp_path))
+    checksums = {"yolo": "test-checksum"}
+    version = pm._compute_version(checksums)
+    rules_digest = pm.version_descriptor["rules_digest"]
+
+    assert version.startswith("v2-")
+    assert pm._compute_version(checksums) == version
+    assert pm.version_descriptor["rules_digest"] == rules_digest
+
+    monkeypatch.setattr(manager, "_ALGORITHM_VERSION", b"alg:v9-iqa-weights-040-060")
+    assert pm._compute_version(checksums) != version
+    assert pm.version_descriptor["rules_digest"] != rules_digest
 
 
 def test_analyze_sync_zero_birds_returns_empty_result(tmp_path: Path) -> None:
