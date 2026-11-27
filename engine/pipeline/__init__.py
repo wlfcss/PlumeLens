@@ -10,6 +10,7 @@ from engine.pipeline.models import (
     QualityGrade,
     QualityScores,
     SpeciesCandidate,
+    StageOutcome,
 )
 
 __all__ = [
@@ -22,4 +23,5 @@ __all__ = [
     "QualityGrade",
     "QualityScores",
     "SpeciesCandidate",
+    "StageOutcome",
 ]

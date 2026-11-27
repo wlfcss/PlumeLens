@@ -26,6 +26,7 @@ from engine.pipeline.models import (
     PipelineResult,
     QualityGrade,
     SpeciesCandidate,
+    StageOutcome,
 )
 from engine.pipeline.pose import (
     FLIGHT_CLASSIFIER_VERSION,
@@ -794,6 +795,7 @@ class PipelineManager:
         t_yolo_ms = (time.perf_counter() - _t) * 1000
 
         staged_birds: list[tuple[Any, Any, QualityGrade, Any]] = []
+        pose_failed = False
         padding = self._settings.crop_padding_ratio
 
         for box in boxes:
@@ -846,6 +848,7 @@ class PipelineManager:
                         crop_origin=crop_origin,
                     )
                 except Exception:
+                    pose_failed = True
                     logger.exception("Pose detection failed", photo_id=photo_id)
             pose_elapsed = (time.perf_counter() - _t) * 1000
             raw_flight_ms = (
@@ -897,9 +900,10 @@ class PipelineManager:
 
         # Step 4: species classification (gated; batch multi-bird photos in one GPU pass)
         species_by_idx: dict[int, list[SpeciesCandidate]] = {}
+        species_failed = False
+        gated_crops: list[Any] = []
         if species_classifier is not None and staged_birds:
             gated_indices: list[int] = []
-            gated_crops: list[Any] = []
             for idx, (box, _scores, bird_grade, pose_info) in enumerate(staged_birds):
                 if self._should_run_species(pose_info, bird_grade):
                     gated_indices.append(idx)
@@ -919,6 +923,7 @@ class PipelineManager:
                         for idx, cands in zip(gated_indices, batched, strict=False):
                             species_by_idx[idx] = cands
                     except Exception:
+                        species_failed = True
                         logger.exception(
                             "Batched species classification failed", photo_id=photo_id
                         )
@@ -927,6 +932,7 @@ class PipelineManager:
                         try:
                             species_by_idx[idx] = species_classifier.classify(crop)
                         except Exception:
+                            species_failed = True
                             logger.exception("Species classification failed", photo_id=photo_id)
                 t_species_ms += (time.perf_counter() - _t) * 1000
 
@@ -948,6 +954,47 @@ class PipelineManager:
                     species=species_name,
                 )
             )
+
+        if not boxes:
+            detection_outcome = StageOutcome(status="ok", reason="no_bird")
+            pose_outcome = StageOutcome(status="skipped", reason="no_bird")
+            quality_outcome = StageOutcome(status="skipped", reason="no_bird")
+            species_outcome = StageOutcome(status="skipped", reason="no_bird")
+        else:
+            detection_outcome = StageOutcome(
+                status="ok", reason="cpu_fallback" if yolo_cpu_fallback else "detected"
+            )
+            quality_outcome = (
+                StageOutcome(status="unavailable", reason="model_unavailable")
+                if assessor is None
+                else StageOutcome(status="ok", reason="ok")
+            )
+            if pose_detector is None:
+                pose_outcome = StageOutcome(status="unavailable", reason="model_unavailable")
+            elif pose_failed:
+                pose_outcome = StageOutcome(status="failed", reason="stage_error", retryable=True)
+            else:
+                pose_found = any(bird.pose is not None for bird in detections)
+                pose_outcome = StageOutcome(status="ok", reason="ok" if pose_found else "no_pose")
+
+            if species_classifier is None:
+                species_outcome = StageOutcome(status="unavailable", reason="model_unavailable")
+            elif not gated_crops:
+                species_outcome = StageOutcome(status="skipped", reason="gated_out")
+            elif species_failed:
+                species_outcome = StageOutcome(
+                    status="failed", reason="stage_error", retryable=True
+                )
+            elif any(
+                candidate.recognition_state != "uncertain"
+                for candidates in species_by_idx.values()
+                for candidate in candidates
+            ):
+                species_outcome = StageOutcome(status="ok", reason="recognized")
+            elif any(species_by_idx.values()):
+                species_outcome = StageOutcome(status="ok", reason="species_uncertain")
+            else:
+                species_outcome = StageOutcome(status="ok", reason="species_rejected")
 
         best = _select_best_detection(detections)
         stage_timings = {
@@ -974,6 +1021,12 @@ class PipelineManager:
             companion_used=False,
             stage_timings=stage_timings,
             yolo_cpu_fallback=yolo_cpu_fallback,
+            stage_outcomes={
+                "detection": detection_outcome,
+                "pose": pose_outcome,
+                "quality": quality_outcome,
+                "species": species_outcome,
+            },
         )
 
     def _should_run_species(

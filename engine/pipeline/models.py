@@ -119,6 +119,14 @@ class BirdAnalysis(BaseModel):
     species: str | None = None
 
 
+class StageOutcome(BaseModel):
+    """Outcome of one pipeline stage for a photo."""
+
+    status: Literal["ok", "skipped", "unavailable", "failed"]
+    reason: str
+    retryable: bool = False
+
+
 class PipelineResult(BaseModel):
     """Complete pipeline output for one photo."""
 
@@ -140,3 +148,4 @@ class PipelineResult(BaseModel):
     # 细粒度管线节点耗时（ms），用于 task_metric 诊断日志；默认空 dict 兼容旧 cache
     stage_timings: dict[str, float] = Field(default_factory=dict)
     yolo_cpu_fallback: bool = False
+    stage_outcomes: dict[str, StageOutcome] = Field(default_factory=dict)
