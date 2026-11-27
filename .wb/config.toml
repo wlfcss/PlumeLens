@@ -1,0 +1,19 @@
+[gate]
+python_version = "3.11"
+uv_extras = ["dev"]
+pytest_config = "pyproject.toml"
+ruff_config = "pyproject.toml"
+pyright_config = "pyproject.toml"
+test_globs = ["tests/engine/**/*.py"]
+shared_fixture_globs = ["tests/engine/conftest.py"]
+protected_globs = [
+  "package.json",
+  "package-lock.json",
+  "electron-builder.yml",
+  "tsconfig*.json",
+  "eslint.config.js",
+  "playwright.config.ts",
+  "vitest.config.ts",
+  "vite.config.ts",
+  "electron.vite.config.ts",
+]
