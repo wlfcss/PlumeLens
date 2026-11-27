@@ -505,7 +505,11 @@
     },
     "featureFilters": {
       "onlyFlying": "Flying only",
-      "onlyFlyingHint": "Show flying frames within the current grade filters"
+      "onlyFlyingHint": "Show flying frames within the current grade filters",
+      "perGroupLabel": "Top / group",
+      "perGroupOption": "{{count}}",
+      "perGroupHint": "Keep the top {{count}} highest-ranked frame(s) per burst/scene group (click again to clear)",
+      "perGroupAria": "Keep top {{count}} per group"
     },
     "poseTags": {
       "eye_visible": "Eye visible",
@@ -969,7 +973,8 @@
       "selectionHint": "Uses the selection filters. Return to selection to change grades or scores.",
       "selectionSummary": "Species: {{species}} · {{flight}} · {{review}} · Grades: {{grades}}",
       "allPostures": "All postures",
-      "confirmedOnly": "Review judgments excluded"
+      "confirmedOnly": "Review judgments excluded",
+      "perGroupSummary": "Burst cap active: keeping top {{count}} per group"
     },
     "scoreRange": {
       "label": "Score range",

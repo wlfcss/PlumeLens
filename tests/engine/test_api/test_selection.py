@@ -892,3 +892,112 @@ async def test_score_sort_prioritizes_effective_grade_and_stable_tiebreakers_thr
         filtered_data["projection_revision"],
     )
     assert list(frozen_filtered.photo_ids) == expected_filtered
+
+
+async def test_selection_max_per_group_retains_top_n_per_scene_and_matches_freeze(
+    selection_client,
+) -> None:
+    """Per-group Top-N keeps highest-ranked photos per scene across sort modes and freeze."""
+    client, db, tmp = selection_client
+    entries = [
+        # Scene 101 (4 frames): manual SELECT on low-score frame wins #1, then auto USABLE 0.88
+        ("s1-manual", 101, "TOP_S1_A.JPG", "2026-04-12T08:00:01+00:00", 0.55, "record", KING),
+        ("s1-high", 101, "TOP_S1_B.JPG", "2026-04-12T08:00:02+00:00", 0.88, "usable", KING),
+        ("s1-mid", 101, "TOP_S1_C.JPG", "2026-04-12T08:00:03+00:00", 0.76, "usable", KING),
+        ("s1-low", 101, "TOP_S1_D.JPG", "2026-04-12T08:00:04+00:00", 0.62, "record", KING),
+        # Scene 102 (3 frames): newest frame has lowest score; Top-1 must still pick highest score
+        ("s2-high", 102, "TOP_S2_A.JPG", "2026-04-12T08:05:01+00:00", 0.84, "usable", EGRET),
+        ("s2-mid", 102, "TOP_S2_B.JPG", "2026-04-12T08:05:02+00:00", 0.71, "usable", EGRET),
+        ("s2-newest-low", 102, "TOP_S2_C.JPG", "2026-04-12T08:05:09+00:00", 0.61, "record", EGRET),
+        # Ungrouped photo (scene_id=None) stays in its own singleton group
+        (
+            "solo-unclustered",
+            None,
+            "TOP_SOLO.JPG",
+            "2026-04-12T08:10:00+00:00",
+            0.64,
+            "record",
+            EGRET,
+        ),
+    ]
+    async with db.transaction() as conn:
+        for photo_id, scene_id, file_name, shot_at, score, grade, sp in entries:
+            await conn.execute(
+                "INSERT INTO photos (id, library_id, file_path, file_name, file_size, "
+                "file_mtime, file_hash, format, created_at, scene_id) "
+                "VALUES (?, 'folder', ?, ?, 10, ?, ?, 'JPG', ?, ?)",
+                (
+                    photo_id,
+                    str(tmp / file_name),
+                    file_name,
+                    shot_at,
+                    f"hash-{photo_id}",
+                    shot_at,
+                    scene_id,
+                ),
+            )
+            await conn.execute(
+                "INSERT INTO analysis_results (id, photo_id, pipeline_version, result_json, "
+                "quality_score, grade, bird_count, species, created_at, is_active) "
+                "VALUES (?, ?, 'test-v1', ?, ?, ?, 1, ?, ?, 1)",
+                (
+                    f"result-{photo_id}",
+                    photo_id,
+                    json.dumps({"detections": [bird(sp)]}),
+                    score,
+                    grade,
+                    NAMES[sp][0],
+                    shot_at,
+                ),
+            )
+    await set_decision(db, "s1-manual", Decision.SELECT)
+
+    # Top-1 per group ordered by score
+    top1_query = {"photo_query": "TOP_", "max_per_group": 1, "sort": "score"}
+    top1_resp = await client.post("/library/folder/selection/query", json=top1_query)
+    assert top1_resp.status_code == 200, top1_resp.text
+    top1_data = top1_resp.json()
+    expected_top1 = ["s1-manual", "s2-high", "solo-unclustered"]
+    assert top1_data["matched_photo_ids"] == expected_top1
+    assert top1_data["matched_count"] == 3
+    # Species facets still reflect full pre-cap counts (4 kingfisher + 4 egret)
+    facet_counts = {f["key"]: f["photo_count"] for f in top1_data["facets"]}
+    assert facet_counts[KING] == 4
+    assert facet_counts[EGRET] == 4
+
+    # Freeze selection reproduces the exact same Top-1 members under the same revision
+    frozen_top1 = await freeze_selection(
+        db,
+        "folder",
+        SelectionQueryRequest(**top1_query),
+        top1_data["projection_revision"],
+    )
+    assert list(frozen_top1.photo_ids) == expected_top1
+
+    # Top-1 per group with display sort="time" still picks quality winners, then orders newest-first
+    top1_time = await client.post(
+        "/library/folder/selection/query",
+        json={"photo_query": "TOP_", "max_per_group": 1, "sort": "time"},
+    )
+    assert top1_time.status_code == 200
+    assert top1_time.json()["matched_photo_ids"] == ["solo-unclustered", "s2-high", "s1-manual"]
+
+    # Top-2 per group keeps 2 from Scene 1 + 2 from Scene 2 + 1 singleton
+    top2_resp = await client.post(
+        "/library/folder/selection/query",
+        json={"photo_query": "TOP_", "max_per_group": 2, "sort": "score"},
+    )
+    assert top2_resp.status_code == 200
+    assert top2_resp.json()["matched_photo_ids"] == [
+        "s1-manual",
+        "s1-high",
+        "s2-high",
+        "s2-mid",
+        "solo-unclustered",
+    ]
+
+    # Validation rejects out-of-range values
+    bad_zero = await client.post("/library/folder/selection/query", json={"max_per_group": 0})
+    assert bad_zero.status_code == 422
+    bad_large = await client.post("/library/folder/selection/query", json={"max_per_group": 51})
+    assert bad_large.status_code == 422

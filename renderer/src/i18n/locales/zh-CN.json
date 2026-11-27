@@ -505,7 +505,11 @@
     },
     "featureFilters": {
       "onlyFlying": "仅飞版",
-      "onlyFlyingHint": "在当前等级筛选内，仅显示飞版照片"
+      "onlyFlyingHint": "在当前等级筛选内，仅显示飞版照片",
+      "perGroupLabel": "每组留",
+      "perGroupOption": "{{count}}张",
+      "perGroupHint": "每个连拍/场景组仅保留综合排序前 {{count}} 张（再次点击取消）",
+      "perGroupAria": "每组最多保留 {{count}} 张"
     },
     "poseTags": {
       "eye_visible": "眼可见",
@@ -969,7 +973,8 @@
       "selectionHint": "范围已固定为选片条件；调整档位或分数请返回选片。",
       "selectionSummary": "鸟种：{{species}} · {{flight}} · {{review}} · 档位：{{grades}}",
       "allPostures": "全部姿态",
-      "confirmedOnly": "不含待审"
+      "confirmedOnly": "不含待审",
+      "perGroupSummary": "连拍精选：每组最多保留前 {{count}} 张"
     },
     "scoreRange": {
       "label": "分数区间",

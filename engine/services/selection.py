@@ -71,6 +71,7 @@ class SelectionPhoto:
     search_texts: tuple[str, ...]
     birds: tuple[BirdIdentity, ...]
     review_revision: str | None
+    scene_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +167,7 @@ def _selection_photo(photo: ProjectedPhoto) -> SelectionPhoto:
         search_texts=tuple(text.casefold() for text in texts),
         birds=birds,
         review_revision=photo.review_revision,
+        scene_id=photo.scene_id,
     )
 
 
@@ -255,6 +257,42 @@ def _shot_time_desc_key(photo: SelectionPhoto) -> tuple[int, float]:
     return (0, -ts) if ts is not None else (1, 0.0)
 
 
+def _group_rank_key(
+    photo: SelectionPhoto,
+) -> tuple[int, float, tuple[int, float], str, str]:
+    """Deterministic within-group quality rank shared with score-order sorting."""
+    return (
+        -_effective_grade_rank(photo),
+        -_normalized_score(photo),
+        _shot_time_asc_key(photo),
+        photo.file_name.casefold(),
+        photo.id,
+    )
+
+
+def _apply_max_per_group(
+    photos: Sequence[SelectionPhoto], max_per_group: int
+) -> list[SelectionPhoto]:
+    """Keep at most `max_per_group` highest-ranked photos per scene group.
+
+    Photos without an assigned `scene_id` stay in singleton groups so ungrouped
+    frames are never collapsed together and accidentally dropped.
+    """
+    buckets: dict[tuple[str, int | str], list[SelectionPhoto]] = {}
+    for photo in photos:
+        group_key: tuple[str, int | str] = (
+            ("scene", photo.scene_id) if photo.scene_id is not None else ("photo", photo.id)
+        )
+        buckets.setdefault(group_key, []).append(photo)
+    kept: list[SelectionPhoto] = []
+    for members in buckets.values():
+        if len(members) <= max_per_group:
+            kept.extend(members)
+        else:
+            kept.extend(sorted(members, key=_group_rank_key)[:max_per_group])
+    return kept
+
+
 def _sort_photos(
     photos: list[SelectionPhoto], query: SelectionQueryRequest
 ) -> list[SelectionPhoto]:
@@ -268,16 +306,7 @@ def _sort_photos(
             photos,
             key=lambda photo: (_shot_time_desc_key(photo), photo.file_name.casefold(), photo.id),
         )
-    return sorted(
-        photos,
-        key=lambda photo: (
-            -_effective_grade_rank(photo),
-            -_normalized_score(photo),
-            _shot_time_asc_key(photo),
-            photo.file_name.casefold(),
-            photo.id,
-        ),
-    )
+    return sorted(photos, key=_group_rank_key)
 
 
 async def _load_photos(db: Database, library_id: str) -> list[PhotoRow]:
@@ -316,7 +345,7 @@ def _project_selection(
 
     # Species itself is deliberately absent from the facet base. Flight is
     # checked on each candidate bird rather than on a different bird in photo.
-    facet_query = query.model_copy(update={"species_keys": []})
+    facet_query = query.model_copy(update={"species_keys": [], "max_per_group": None})
     base = [photo for photo in photos if _matches_photo_conditions(photo, facet_query, keyword)]
     counts: dict[str, set[str]] = {key: set() for key in metadata}
     review_counts: dict[str, set[str]] = {key: set() for key in metadata}
@@ -339,6 +368,8 @@ def _project_selection(
         elif query.only_flying and not any(bird.flying for bird in photo.birds):
             continue
         matched.append(photo)
+    if query.max_per_group is not None:
+        matched = _apply_max_per_group(matched, query.max_per_group)
     matched = _sort_photos(matched, query)
     facets = [
         SelectionSpeciesFacet(

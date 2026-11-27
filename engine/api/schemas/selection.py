@@ -20,6 +20,7 @@ class SelectionQueryRequest(BaseModel):
     include_no_bird: bool = False
     include_failed: bool = False
     only_flying: bool = False
+    max_per_group: int | None = Field(default=None, ge=1, le=50)
     photo_query: str = Field(default="", max_length=500)
     sort: Literal["score", "time", "name"] = "score"
 

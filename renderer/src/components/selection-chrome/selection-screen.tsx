@@ -21,6 +21,7 @@ import {
   Feather,
   FolderOpen,
   FolderSearch2,
+  Layers,
   MoreHorizontal,
   PencilLine,
   RefreshCw,
@@ -110,6 +111,7 @@ export function SelectionScreen({
   activeFolderSummary,
   activeQuickFilters,
   onlyFlying,
+  maxPerGroup = null,
   activeSort,
   analysisStarting,
   filteredGroups,
@@ -131,6 +133,7 @@ export function SelectionScreen({
   relinkingFolderId,
   setActiveQuickFilter,
   setOnlyFlying,
+  setMaxPerGroup,
   setActiveSort,
   setFocusedPhotoId,
   setRoute,
@@ -151,6 +154,7 @@ export function SelectionScreen({
   activeFolderSummary: FolderSummary
   activeQuickFilters: QuickFilter[]
   onlyFlying: boolean
+  maxPerGroup?: number | null
   activeSort: SortMode
   analysisStarting: boolean
   filteredGroups: Array<{ group: PhotoGroupRecord; photos: PhotoRecord[] }>
@@ -172,6 +176,7 @@ export function SelectionScreen({
   relinkingFolderId: string | null
   setActiveQuickFilter: (filter: QuickFilter) => void
   setOnlyFlying: (enabled: boolean) => void
+  setMaxPerGroup?: (value: number | null) => void
   setActiveSort: (sort: SortMode) => void
   setFocusedPhotoId: (photoId: string | null) => void
   setRoute: (route: AppRoute) => void
@@ -336,8 +341,10 @@ export function SelectionScreen({
             speciesFilterProps={speciesFilterProps}
             activeQuickFilters={activeQuickFilters}
             activeSort={activeSort}
+            maxPerGroup={maxPerGroup}
             onlyFlying={onlyFlying}
             setActiveQuickFilter={setActiveQuickFilter}
+            setMaxPerGroup={setMaxPerGroup}
             setOnlyFlying={setOnlyFlying}
             setActiveSort={setActiveSort}
             setViewMode={setViewMode}
@@ -434,6 +441,7 @@ export function SelectionScreen({
         analysisStarting={analysisStarting}
         compactMoreOpen={compactMoreOpen}
         compactMoreRef={compactMoreRef}
+        maxPerGroup={maxPerGroup}
         onOpenExport={onOpenExport}
         onStartAnalysis={onStartAnalysis}
         onlyFlying={onlyFlying}
@@ -441,6 +449,7 @@ export function SelectionScreen({
         setActiveQuickFilter={setActiveQuickFilter}
         setActiveSort={setActiveSort}
         setCompactMoreOpen={setCompactMoreOpen}
+        setMaxPerGroup={setMaxPerGroup}
         setOnlyFlying={setOnlyFlying}
         setViewMode={setViewMode}
         summary={activeFolderSummary}
@@ -575,6 +584,61 @@ function FolderRail({
   )
 }
 
+const PER_GROUP_OPTIONS = [1, 2, 3] as const
+
+function PerGroupLimitControl({
+  compact = false,
+  maxPerGroup,
+  setMaxPerGroup,
+  t,
+}: {
+  compact?: boolean
+  maxPerGroup: number | null
+  setMaxPerGroup?: (value: number | null) => void
+  t: ReturnType<typeof useTranslation>['t']
+}) {
+  if (!setMaxPerGroup) return null
+  return (
+    <div
+      aria-label={t('selection.featureFilters.perGroupLabel')}
+      className={cn(
+        'per-group-filter',
+        compact && 'per-group-filter--compact',
+        maxPerGroup !== null && 'per-group-filter--active',
+      )}
+      data-testid={compact ? 'per-group-filter-compact' : 'per-group-filter'}
+      role="group"
+    >
+      <span className="per-group-filter__label">
+        <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+        {t('selection.featureFilters.perGroupLabel')}
+      </span>
+      <div className="per-group-filter__options">
+        {PER_GROUP_OPTIONS.map((count) => {
+          const active = maxPerGroup === count
+          return (
+            <button
+              aria-label={t('selection.featureFilters.perGroupAria', { count })}
+              aria-pressed={active}
+              className={cn(
+                'per-group-filter__option',
+                active && 'per-group-filter__option--active',
+              )}
+              data-testid={`per-group-option-${count}`}
+              key={count}
+              onClick={() => setMaxPerGroup(active ? null : count)}
+              title={t('selection.featureFilters.perGroupHint', { count })}
+              type="button"
+            >
+              {t('selection.featureFilters.perGroupOption', { count })}
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
 function SelectionCompactHeader({
   speciesFilterProps,
   activeFolder,
@@ -583,6 +647,7 @@ function SelectionCompactHeader({
   analysisStarting,
   compactMoreOpen,
   compactMoreRef,
+  maxPerGroup,
   onOpenExport,
   onStartAnalysis,
   onlyFlying,
@@ -590,6 +655,7 @@ function SelectionCompactHeader({
   setActiveQuickFilter,
   setActiveSort,
   setCompactMoreOpen,
+  setMaxPerGroup,
   setOnlyFlying,
   setViewMode,
   summary,
@@ -604,6 +670,7 @@ function SelectionCompactHeader({
   analysisStarting: boolean
   compactMoreOpen: boolean
   compactMoreRef: RefObject<HTMLDivElement | null>
+  maxPerGroup: number | null
   onOpenExport: () => void
   onStartAnalysis: () => void
   onlyFlying: boolean
@@ -611,6 +678,7 @@ function SelectionCompactHeader({
   setActiveQuickFilter: (filter: QuickFilter) => void
   setActiveSort: (sort: SortMode) => void
   setCompactMoreOpen: (open: boolean) => void
+  setMaxPerGroup?: (value: number | null) => void
   setOnlyFlying: (enabled: boolean) => void
   setViewMode: (mode: ViewMode) => void
   summary: FolderSummary
@@ -697,6 +765,12 @@ function SelectionCompactHeader({
           <Feather className="h-3.5 w-3.5" />
           {t('selection.featureFilters.onlyFlying')}
         </button>
+        <PerGroupLimitControl
+          compact
+          maxPerGroup={maxPerGroup}
+          setMaxPerGroup={setMaxPerGroup}
+          t={t}
+        />
         <SpeciesFilter {...speciesFilterProps} />
       </div>
 
@@ -794,6 +868,12 @@ function SelectionCompactHeader({
                     <Feather className="h-3.5 w-3.5" />
                     {t('selection.featureFilters.onlyFlying')}
                   </button>
+                  <PerGroupLimitControl
+                    compact
+                    maxPerGroup={maxPerGroup}
+                    setMaxPerGroup={setMaxPerGroup}
+                    t={t}
+                  />
                 </div>
               </div>
               <div className="selection-compact-menu__section">
@@ -1168,9 +1248,11 @@ function SelectionControls({
   speciesFilterProps,
   activeQuickFilters,
   activeSort,
+  maxPerGroup,
   onlyFlying,
   setActiveQuickFilter,
   setOnlyFlying,
+  setMaxPerGroup,
   setActiveSort,
   setViewMode,
   t,
@@ -1179,9 +1261,11 @@ function SelectionControls({
   speciesFilterProps: SpeciesFilterProps
   activeQuickFilters: QuickFilter[]
   activeSort: SortMode
+  maxPerGroup: number | null
   onlyFlying: boolean
   setActiveQuickFilter: (filter: QuickFilter) => void
   setOnlyFlying: (enabled: boolean) => void
+  setMaxPerGroup?: (value: number | null) => void
   setActiveSort: (sort: SortMode) => void
   setViewMode: (mode: ViewMode) => void
   t: ReturnType<typeof useTranslation>['t']
@@ -1214,6 +1298,11 @@ function SelectionControls({
           <Feather className="h-3.5 w-3.5" />
           {t('selection.featureFilters.onlyFlying')}
         </button>
+        <PerGroupLimitControl
+          maxPerGroup={maxPerGroup}
+          setMaxPerGroup={setMaxPerGroup}
+          t={t}
+        />
         <SpeciesFilter {...speciesFilterProps} />
       </div>
       <div className="control-row">

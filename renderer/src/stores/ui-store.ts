@@ -27,6 +27,7 @@ interface UIState {
   activeSpeciesId: string | null
   activeQuickFilters: QuickFilter[]
   onlyFlying: boolean
+  maxPerGroup: number | null
   activeSort: 'score' | 'shot_at' | 'name'
   viewMode: ViewMode
   searchQuery: string
@@ -42,6 +43,7 @@ interface UIState {
   setActiveQuickFilter: (filter: QuickFilter) => void
   setActiveQuickFilters: (filters: QuickFilter[]) => void
   setOnlyFlying: (enabled: boolean) => void
+  setMaxPerGroup: (value: number | null) => void
   setActiveSort: (sort: UIState['activeSort']) => void
   setViewMode: (mode: ViewMode) => void
   setSearchQuery: (value: string) => void
@@ -72,6 +74,7 @@ export const useUIStore = create<UIState>()((set) => ({
   activeSpeciesId: null,
   activeQuickFilters: ['select', 'usable', 'record'],
   onlyFlying: false,
+  maxPerGroup: null,
   activeSort: 'score',
   viewMode: 'grouped',
   searchQuery: '',
@@ -102,6 +105,7 @@ export const useUIStore = create<UIState>()((set) => ({
     }),
   setActiveQuickFilters: (activeQuickFilters) => set({ activeQuickFilters }),
   setOnlyFlying: (onlyFlying) => set({ onlyFlying }),
+  setMaxPerGroup: (maxPerGroup) => set({ maxPerGroup }),
   setActiveSort: (activeSort) => set({ activeSort }),
   setViewMode: (viewMode) => set({ viewMode }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),

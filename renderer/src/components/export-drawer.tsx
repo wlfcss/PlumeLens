@@ -1081,6 +1081,11 @@ export function ExportDrawer({
                   .join(t('common.listSeparator')),
               })}
             </p>
+            {selection.query.max_per_group ? (
+              <p data-testid="export-per-group-summary">
+                {t('export.scope.perGroupSummary', { count: selection.query.max_per_group })}
+              </p>
+            ) : null}
             <p>{t('export.scope.selectionHint')}</p>
           </div>
         ) : (

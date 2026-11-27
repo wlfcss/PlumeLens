@@ -239,6 +239,7 @@ export default function App() {
     removeSelectionSpeciesFilter,
     setActiveQuickFilters,
     onlyFlying,
+    maxPerGroup,
     activeSort,
     viewMode,
     searchQuery,
@@ -250,6 +251,7 @@ export default function App() {
     setActiveSpeciesId,
     setActiveQuickFilter,
     setOnlyFlying,
+    setMaxPerGroup,
     setActiveSort,
     setViewMode,
     setSearchQuery,
@@ -269,6 +271,7 @@ export default function App() {
       removeSelectionSpeciesFilter: state.removeSelectionSpeciesFilter,
       setActiveQuickFilters: state.setActiveQuickFilters,
       onlyFlying: state.onlyFlying,
+      maxPerGroup: state.maxPerGroup,
       activeSort: state.activeSort,
       viewMode: state.viewMode,
       searchQuery: state.searchQuery,
@@ -280,6 +283,7 @@ export default function App() {
       setActiveSpeciesId: state.setActiveSpeciesId,
       setActiveQuickFilter: state.setActiveQuickFilter,
       setOnlyFlying: state.setOnlyFlying,
+      setMaxPerGroup: state.setMaxPerGroup,
       setActiveSort: state.setActiveSort,
       setViewMode: state.setViewMode,
       setSearchQuery: state.setSearchQuery,
@@ -420,10 +424,11 @@ export default function App() {
       include_no_bird: !activeQuickFilters.length || activeQuickFilters.includes('no_bird'),
       include_failed: activeQuickFilters.includes('failed'),
       only_flying: onlyFlying,
+      max_per_group: maxPerGroup,
       photo_query: deferredSearch,
       sort: activeSort === 'shot_at' ? 'time' : activeSort,
     }),
-    [activeQuickFilters, activeSort, deferredSearch, onlyFlying, speciesFilter],
+    [activeQuickFilters, activeSort, deferredSearch, maxPerGroup, onlyFlying, speciesFilter],
   )
   const coherentSelection = useCoherentSelection(
     activeFolder?.id ?? null,
@@ -1001,6 +1006,7 @@ export default function App() {
     viewMode,
     activeSort,
     onlyFlying ? 'flying' : 'all',
+    maxPerGroup ? `top-${maxPerGroup}` : 'all-group',
     activeQuickFilters.join(','),
     deferredSearch,
     visibleFolders.length,
@@ -1099,6 +1105,7 @@ export default function App() {
               onClearFilters={() => {
                 setActiveQuickFilters([])
                 setOnlyFlying(false)
+                setMaxPerGroup(null)
                 setSearchQuery('')
                 if (activeFolder) setSelectionSpeciesFilter(activeFolder.id, DEFAULT_SPECIES_FILTER)
               }}
@@ -1108,6 +1115,7 @@ export default function App() {
                   activeQuickFilters.includes(grade as 'select' | 'usable' | 'record'),
                 ) &&
                 !onlyFlying &&
+                maxPerGroup === null &&
                 !searchQuery &&
                 speciesFilter.keys.length === 0 &&
                 speciesFilter.includeReview
@@ -1115,6 +1123,7 @@ export default function App() {
               onRestoreFilters={() => {
                 setActiveQuickFilters(['select', 'usable', 'record'])
                 setOnlyFlying(false)
+                setMaxPerGroup(null)
                 setSearchQuery('')
                 if (activeFolder) setSelectionSpeciesFilter(activeFolder.id, DEFAULT_SPECIES_FILTER)
               }}
@@ -1124,6 +1133,7 @@ export default function App() {
               activeFolderSummary={activeFolderSummary}
               activeQuickFilters={activeQuickFilters}
               onlyFlying={onlyFlying}
+              maxPerGroup={maxPerGroup}
               activeSort={activeSort}
               analysisStarting={startBatch.isPending}
               filteredGroups={folderGroups}
@@ -1145,6 +1155,7 @@ export default function App() {
               relinkingFolderId={relinkingFolderId}
               setActiveQuickFilter={setActiveQuickFilter}
               setOnlyFlying={setOnlyFlying}
+              setMaxPerGroup={setMaxPerGroup}
               setActiveSort={setActiveSort}
               setFocusedPhotoId={setFocusedPhotoId}
               setRoute={setRoute}

@@ -2359,6 +2359,78 @@ button:disabled {
   color: var(--pl-fg-0);
 }
 
+.per-group-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  border: 1px solid color-mix(in srgb, var(--pl-success) 26%, var(--pl-border-1));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--pl-success) 4%, transparent);
+  padding: 2px 4px 2px 9px;
+  transition:
+    border-color var(--pl-motion-fast) var(--pl-ease),
+    background-color var(--pl-motion-fast) var(--pl-ease);
+}
+
+.per-group-filter--active {
+  border-color: color-mix(in srgb, var(--pl-success) 68%, var(--pl-fg-0));
+  background: color-mix(in srgb, var(--pl-success) 14%, rgba(255, 255, 255, 0.03));
+}
+
+.per-group-filter--compact {
+  min-height: 26px;
+  padding: 2px 3px 2px 7px;
+}
+
+.per-group-filter__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: color-mix(in srgb, var(--pl-success) 78%, var(--pl-fg-1));
+  font-size: 11px;
+  font-weight: 560;
+  white-space: nowrap;
+}
+
+.per-group-filter__options {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.per-group-filter__option {
+  display: inline-flex;
+  min-width: 24px;
+  min-height: 22px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--pl-fg-2);
+  cursor: pointer;
+  font-family: var(--pl-font-data);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 0 7px;
+  transition:
+    background-color var(--pl-motion-fast) var(--pl-ease),
+    border-color var(--pl-motion-fast) var(--pl-ease),
+    color var(--pl-motion-fast) var(--pl-ease);
+}
+
+.per-group-filter__option:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--pl-fg-0);
+}
+
+.per-group-filter__option--active {
+  border-color: color-mix(in srgb, var(--pl-success) 70%, var(--pl-fg-0));
+  background: color-mix(in srgb, var(--pl-success) 26%, rgba(255, 255, 255, 0.05));
+  color: var(--pl-fg-0);
+}
+
 .chip--accent,
 .status-pill--accent {
   border-color: rgba(255, 31, 45, 0.65);

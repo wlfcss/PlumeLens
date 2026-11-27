@@ -63,6 +63,7 @@ export interface SelectionQuery {
   include_no_bird: boolean
   include_failed: boolean
   only_flying: boolean
+  max_per_group?: number | null
   photo_query: string
   sort: 'score' | 'time' | 'name'
 }
