@@ -378,6 +378,13 @@ export interface AfOverlay {
 }
 
 export type SharpnessSource = 'eye' | 'head' | 'none'
+export type StageOutcomeStatus = 'ok' | 'skipped' | 'unavailable' | 'failed'
+
+export interface StageOutcome {
+  status: StageOutcomeStatus
+  reason: string
+  retryable?: boolean
+}
 
 export interface BestDetection {
   index: number
@@ -473,6 +480,7 @@ export interface PhotoRow {
   exif: Record<string, unknown> | null // EXIF whitelist 字段 + structured AF metadata
   best_detection: BestDetection | null // 深度复核需要画 bbox / 关键点
   detections: BirdDetectionDetail[] | null
+  stage_outcomes?: Record<string, StageOutcome> | null
 }
 
 export interface LibraryDetail {

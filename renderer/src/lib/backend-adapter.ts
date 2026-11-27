@@ -20,6 +20,7 @@ import type {
   ProblemTagId,
   SelectionDecision,
   SpeciesCandidate,
+  StageOutcome,
 } from '@/lib/workspace-types'
 import { gradeLabelKey } from '@/lib/i18n-keys'
 import { resolveSpeciesCanonicalSci } from '@/lib/species-wiki'
@@ -331,6 +332,32 @@ function buildPreviewBg(thumbRel: string | null, photoId: string): string {
   return gradientPlaceholder(photoId)
 }
 
+function extractStageOutcomes(
+  raw: PhotoRow['stage_outcomes'],
+): Record<string, StageOutcome> | null {
+  if (!raw || typeof raw !== 'object') return null
+  const out: Record<string, StageOutcome> = {}
+  for (const [stage, outcome] of Object.entries(raw)) {
+    if (!outcome || typeof outcome !== 'object') continue
+    const { status, reason, retryable } = outcome
+    if (
+      (status === 'ok' ||
+        status === 'skipped' ||
+        status === 'unavailable' ||
+        status === 'failed') &&
+      typeof reason === 'string' &&
+      reason.length > 0
+    ) {
+      out[stage] = {
+        status,
+        reason,
+        retryable: Boolean(retryable),
+      }
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
 function extractLocalSharpness(
   detection: Pick<BestDetection, 'quality' | 'sharpness_source'> | null | undefined,
 ): { eyeSharpness: number | null; sharpnessSource: 'eye' | 'head' | 'none' | null } {
@@ -410,6 +437,7 @@ export function buildPhotoRecordFromRow(
     analysisStatus: row.analysis_status ?? (isAnalyzed ? 'done' : 'pending'),
     analysisErrorCode: row.analysis_error_code ?? null,
     analysisError: row.analysis_error ?? null,
+    stageOutcomes: extractStageOutcomes(row.stage_outcomes),
     poseTags: derivePoseTags(row),
     problemTags: deriveProblemTags(row),
     sceneTag: 'record_shot',

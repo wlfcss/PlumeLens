@@ -55,6 +55,7 @@ import {
 } from '@/lib/photo-grid-helpers'
 import { formatLocalSharpnessDisplay } from '@/lib/local-sharpness'
 import { describePhotoGradeExplanation } from '@/lib/review-grade-explanation'
+import { collectNotableStageNotices } from '@/lib/stage-outcomes'
 import {
   speciesSourceBadge,
   speciesSourceDetail,
@@ -337,6 +338,10 @@ export function ReviewModal({
   const detailSharpness = useMemo(
     () => formatLocalSharpnessDisplay(compareTargetPhoto, detailActiveBird, t),
     [compareTargetPhoto, detailActiveBird, t],
+  )
+  const stageNotices = useMemo(
+    () => (detailReady ? collectNotableStageNotices(compareTargetPhoto.stageOutcomes, t) : []),
+    [compareTargetPhoto.stageOutcomes, detailReady, t],
   )
 
   useEffect(() => {
@@ -935,6 +940,31 @@ export function ReviewModal({
               <span>{gradeExplanation.summary}</span>
               {gradeExplanation.detail ? <small>{gradeExplanation.detail}</small> : null}
             </div>
+            {stageNotices.length > 0 ? (
+              <ul
+                aria-label={t('selection.review.stageDiagnostics.label')}
+                className="review-stage-notices"
+                data-testid="review-stage-notices"
+              >
+                {stageNotices.map((notice) => (
+                  <li
+                    className={cn(
+                      'review-stage-notices__item',
+                      `review-stage-notices__item--${notice.tone}`,
+                    )}
+                    data-reason={notice.reason}
+                    data-retryable={String(notice.retryable)}
+                    data-stage={notice.stage}
+                    data-status={notice.status}
+                    key={notice.stage}
+                  >
+                    <strong>{notice.stageLabel}</strong>
+                    <span>{notice.text}</span>
+                    {notice.retryLabel ? <em>{notice.retryLabel}</em> : null}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
 
             {/* 关键指标 3 列 — head/eye 移到 PoseChipsRow,birdCount 移除(单鸟图永远 1,
                 多鸟图由 SpeciesOverrideEditor bird tabs 表达,这里冗余)。 */}

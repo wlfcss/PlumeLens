@@ -8,6 +8,8 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
+from engine.pipeline.models import StageOutcome
+
 # 共用 species_source union：避免 typo 静默通过（schema audit C 修复）
 SpeciesSource = Literal[
     "none",
@@ -305,6 +307,8 @@ class PhotoRow(PhotoProjection):
     # 最佳鸟的检测细节（深度复核要画 bbox / 关键点）
     best_detection: BestDetection | None = None
     detections: list[BirdDetectionDetail] | None = None
+    # 结构化管线阶段诊断（仅深度复核 / full 视图透传，避免膨胀大图库摘要）
+    stage_outcomes: dict[str, StageOutcome] | None = None
 
 
 class LibraryDetail(BaseModel):

@@ -10065,6 +10065,64 @@ dialog::backdrop {
   font-size: 11px;
 }
 
+.review-stage-notices {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.review-stage-notices__item {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--pl-border-0);
+  border-radius: var(--pl-radius-sm);
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 11px;
+  color: var(--pl-fg-2);
+}
+
+.review-stage-notices__item strong {
+  flex-shrink: 0;
+  font-family: var(--pl-font-data);
+  font-weight: 600;
+  color: var(--pl-fg-0);
+}
+
+.review-stage-notices__item span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.review-stage-notices__item em {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(220, 130, 130, 0.35);
+  font-family: var(--pl-font-data);
+  font-size: 10px;
+  font-style: normal;
+  color: rgb(220, 130, 130);
+}
+
+.review-stage-notices__item--warn {
+  border-color: rgba(220, 130, 130, 0.35);
+  background: rgba(220, 130, 130, 0.06);
+}
+
+.review-stage-notices__item--warn strong {
+  color: rgb(235, 150, 150);
+}
+
+.review-stage-notices__item--info {
+  border-color: rgba(110, 175, 240, 0.28);
+  background: rgba(110, 175, 240, 0.05);
+}
+
 .review-compare-toggle {
   display: inline-flex;
   align-items: center;

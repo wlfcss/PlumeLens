@@ -707,6 +707,26 @@
         "flyingUpgrade": "基础档「{{base}}」因头眼齐飞版升为「{{model}}」",
         "scoreDirect": "综合画质 {{score}} 直接定为「{{model}}」",
         "baseScoreNote": "综合基础分 {{score}}（{{base}}）"
+      },
+      "stageDiagnostics": {
+        "label": "阶段诊断",
+        "retryable": "可重试",
+        "stages": {
+          "detection": "主检测",
+          "pose": "姿态",
+          "quality": "画质",
+          "species": "物种"
+        },
+        "reasons": {
+          "cpu_fallback": "已回退至 CPU 执行",
+          "model_unavailable": "模型未加载，使用保守降级",
+          "stage_error": "该阶段运行异常",
+          "no_pose": "未检出有效姿态关键点",
+          "gated_out": "未满足门控条件，已跳过识别",
+          "species_rejected": "模型已推理但拒识（无高置信候选）",
+          "species_uncertain": "候选置信度不足，待人工确认",
+          "generic": "阶段状态：{{reason}}"
+        }
       }
     },
     "reviewReasons": {

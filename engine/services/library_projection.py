@@ -28,6 +28,7 @@ from engine.api.schemas.library import (
     SpeciesSource,
 )
 from engine.core.database import Database
+from engine.pipeline.models import StageOutcome
 from engine.services.decisions import (
     SpeciesOverride,
     SpeciesOverrideRecord,
@@ -1085,6 +1086,28 @@ def project_library_photos(
         except Exception:
             return None, None, None, None
 
+    def _extract_stage_outcomes(result_json: object) -> dict[str, StageOutcome] | None:
+        if not result_json:
+            return None
+        try:
+            data = json.loads(str(result_json))
+        except Exception:
+            return None
+        if not isinstance(data, Mapping):
+            return None
+        raw_outcomes = data.get("stage_outcomes")
+        if not isinstance(raw_outcomes, Mapping):
+            return None
+        outcomes: dict[str, StageOutcome] = {}
+        for stage, raw in raw_outcomes.items():
+            if not isinstance(stage, str):
+                continue
+            try:
+                outcomes[stage] = StageOutcome.model_validate(raw)
+            except Exception:
+                continue
+        return outcomes or None
+
     photo_by_id: dict[str, ProjectedPhoto] = {}
     for r in context_rows:
         photo_id = str(r["id"])
@@ -1175,6 +1198,8 @@ def project_library_photos(
             best_detection=best,  # type: ignore[arg-type]
             detections=details,  # type: ignore[arg-type]
         )
+        if isinstance(photo, PhotoRow):
+            photo.stage_outcomes = _extract_stage_outcomes(r["result_json"])
         photo_by_id[photo.id] = photo
 
     _apply_group_species_consensus(list(photo_by_id.values()))

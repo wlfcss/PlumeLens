@@ -7,7 +7,7 @@ import json
 
 import pytest
 from engine.api.routes import archive
-from engine.api.schemas.library import PhotoSummary
+from engine.api.schemas.library import PhotoRow, PhotoSummary
 from engine.pipeline.models import (
     BirdAnalysis,
     BoundingBox,
@@ -15,6 +15,7 @@ from engine.pipeline.models import (
     QualityGrade,
     QualityScores,
     SpeciesCandidate,
+    StageOutcome,
 )
 from engine.services import library_projection, library_summary
 
@@ -328,3 +329,130 @@ def test_v11_sharpness_source_is_projected_and_compact_streamed_while_legacy_def
                 library_summary.dump_compact_summary_row(legacy_photo, "/photos/")
             )
             assert "sharpness_source" not in compact_legacy["detections"][0]
+
+
+def test_stage_outcomes_projected_on_full_review_row_only_and_malformed_ignored() -> None:
+    species = SpeciesCandidate(
+        canonical_sci="Egretta garzetta",
+        canonical_zh="白鹭",
+        canonical_en="Little Egret",
+        confidence=0.9,
+        recognition_state="recognized",
+    )
+    bird = BirdAnalysis(
+        bbox=BoundingBox(x1=0, y1=0, x2=40, y2=40, confidence=0.95),
+        quality=QualityScores(
+            clipiqa=0.8,
+            hyperiqa=0.7,
+            combined=0.74,
+            eye_sharpness=0.81,
+            sharpness_source="eye",
+        ),
+        grade=QualityGrade.USABLE,
+        species=species.canonical_zh,
+        species_candidates=[species],
+    )
+    outcomes = {
+        "detection": StageOutcome(status="ok", reason="cpu_fallback"),
+        "pose": StageOutcome(status="failed", reason="stage_error", retryable=True),
+        "quality": StageOutcome(status="ok", reason="ok"),
+        "species": StageOutcome(status="ok", reason="species_rejected"),
+    }
+    with_outcomes = PipelineResult(
+        photo_id="p-outcomes",
+        detections=[bird],
+        best=bird,
+        bird_count=1,
+        pipeline_version="v2-stage",
+        duration_ms=15.0,
+        stage_outcomes=outcomes,
+    )
+    malformed_payload = json.loads(with_outcomes.model_dump_json())
+    malformed_payload["stage_outcomes"] = {
+        "pose": {"status": "failed", "reason": "stage_error", "retryable": True},
+        "broken": {"status": "bogus", "reason": "nope"},
+    }
+    legacy_payload = json.loads(with_outcomes.model_dump_json())
+    legacy_payload.pop("stage_outcomes", None)
+
+    base_row: dict[str, object] = dict.fromkeys(
+        (
+            "format",
+            "width",
+            "height",
+            "thumb_grid",
+            "thumb_preview",
+            "file_mtime",
+            "exif_json",
+            "file_hash",
+            "scene_id",
+            "companion_path",
+            "companion_format",
+            "companion_size",
+            "country",
+            "province",
+            "city",
+            "district",
+            "place",
+            "decision",
+            "task_status",
+            "task_error",
+        )
+    )
+    rows = [
+        {
+            **base_row,
+            "id": "p-outcomes",
+            "file_path": "/photos/outcomes.jpg",
+            "file_name": "outcomes.jpg",
+            "created_at": "2026-11-27",
+            "input_revision": 0,
+            "pipeline_version": "v2-stage",
+            "grade": QualityGrade.USABLE.value,
+            "quality_score": 0.74,
+            "bird_count": 1,
+            "species": None,
+            "result_json": with_outcomes.model_dump_json(),
+        },
+        {
+            **base_row,
+            "id": "p-malformed",
+            "file_path": "/photos/malformed.jpg",
+            "file_name": "malformed.jpg",
+            "created_at": "2026-11-27",
+            "input_revision": 0,
+            "pipeline_version": "v2-stage",
+            "grade": QualityGrade.USABLE.value,
+            "quality_score": 0.74,
+            "bird_count": 1,
+            "species": None,
+            "result_json": json.dumps(malformed_payload),
+        },
+        {
+            **base_row,
+            "id": "p-legacy",
+            "file_path": "/photos/legacy.jpg",
+            "file_name": "legacy.jpg",
+            "created_at": "2026-11-26",
+            "input_revision": 0,
+            "pipeline_version": "v2-old",
+            "grade": QualityGrade.USABLE.value,
+            "quality_score": 0.74,
+            "bird_count": 1,
+            "species": None,
+            "result_json": json.dumps(legacy_payload),
+        },
+    ]
+
+    full_photos = library_projection.project_library_photos(rows, rows, {}, summary=False)
+    assert all(isinstance(photo, PhotoRow) for photo in full_photos)
+    assert full_photos[0].stage_outcomes == outcomes
+    assert full_photos[1].stage_outcomes == {
+        "pose": StageOutcome(status="failed", reason="stage_error", retryable=True)
+    }
+    assert full_photos[1].best_detection is not None
+    assert full_photos[2].stage_outcomes is None
+
+    summary_photos = library_projection.project_library_photos(rows, rows, {}, summary=True)
+    assert all(isinstance(photo, PhotoSummary) for photo in summary_photos)
+    assert all(not hasattr(photo, "stage_outcomes") for photo in summary_photos)

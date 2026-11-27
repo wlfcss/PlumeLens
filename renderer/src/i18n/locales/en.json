@@ -707,6 +707,26 @@
         "flyingUpgrade": "Base {{base}} upgraded to {{model}} (flying with head & eye visible)",
         "scoreDirect": "Combined quality {{score}} scored as {{model}}",
         "baseScoreNote": "Base score {{score}} ({{base}})"
+      },
+      "stageDiagnostics": {
+        "label": "Stage diagnostics",
+        "retryable": "Retryable",
+        "stages": {
+          "detection": "Detection",
+          "pose": "Pose",
+          "quality": "Quality",
+          "species": "Species"
+        },
+        "reasons": {
+          "cpu_fallback": "Fell back to CPU execution",
+          "model_unavailable": "Model unavailable; conservative fallback used",
+          "stage_error": "Stage encountered a runtime error",
+          "no_pose": "No valid pose keypoints detected",
+          "gated_out": "Skipped by species gating criteria",
+          "species_rejected": "Classifier rejected (no qualifying candidates)",
+          "species_uncertain": "Candidate confidence is uncertain; review needed",
+          "generic": "Stage status: {{reason}}"
+        }
       }
     },
     "reviewReasons": {

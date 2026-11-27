@@ -17,6 +17,13 @@ export type PhotoGrade = 'reject' | 'record' | 'usable' | 'select'
 export type SelectionDecision = PhotoGrade | null
 export type AnalysisStatus = 'pending' | 'running' | 'done' | 'failed'
 export type SharpnessSource = 'eye' | 'head' | 'none'
+export type StageOutcomeStatus = 'ok' | 'skipped' | 'unavailable' | 'failed'
+
+export interface StageOutcome {
+  status: StageOutcomeStatus
+  reason: string
+  retryable: boolean
+}
 export type PhotoGroupType = 'burst' | 'scene' | 'time' | 'species'
 export type PoseTagId = 'eye_visible' | 'head_clean' | 'wings_open' | 'perched' | 'multi_bird'
 export type ProblemTagId =
@@ -164,6 +171,8 @@ export interface PhotoRecord {
   analysisErrorCode?: string | null
   /** 原始错误消息(英文 PIL/rawpy),没匹配上 code 时 fallback 显示。 */
   analysisError?: string | null
+  /** 结构化管线阶段诊断（深度复核按需加载，区分无鸟/拒识/门控跳过/模型未加载/可重试异常）。 */
+  stageOutcomes?: Record<string, StageOutcome> | null
   poseTags: PoseTagId[]
   problemTags: ProblemTagId[]
   sceneTag: SceneTagId
