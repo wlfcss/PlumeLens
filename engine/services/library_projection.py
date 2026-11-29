@@ -55,6 +55,25 @@ _SUMMARY_CANDIDATE_KEYS = (
 )
 
 
+def persisted_best_detection_index(
+    detections: Sequence[dict[str, Any]], best: object
+) -> int:
+    """Use the pipeline's saved choice, with score ordering for legacy rows."""
+    if isinstance(best, dict):
+        for index, detection in enumerate(detections):
+            if detection == best:
+                return index
+
+    def score(detection: dict[str, Any]) -> float:
+        quality = detection.get("quality")
+        try:
+            return float(quality.get("combined", -1)) if isinstance(quality, dict) else -1.0
+        except (TypeError, ValueError, OverflowError):
+            return -1.0
+
+    return max(range(len(detections)), key=lambda index: score(detections[index]))
+
+
 def _classify_analysis_error(error_msg: str) -> str:
     """把底层错误消息(英文,来自 PIL/rawpy/sweeper)归类为产品语义 code,
     供前端按 locale i18n 显示用户能看懂的文案。"""
@@ -903,13 +922,6 @@ def project_library_photos(
         state = first.get("recognition_state")
         return str(state) if state else None
 
-    def _detection_score(detection: dict) -> float:
-        quality = detection.get("quality") or {}
-        try:
-            return float(quality.get("combined", -1))
-        except Exception:
-            return -1.0
-
     def _build_detection_detail(
         index: int,
         detection: dict,
@@ -1056,10 +1068,7 @@ def project_library_photos(
             detections_raw = data.get("detections") or []
             if not detections_raw:
                 return None, None, None, None
-            best_index = max(
-                range(len(detections_raw)),
-                key=lambda i: _detection_score(detections_raw[i]),
-            )
+            best_index = persisted_best_detection_index(detections_raw, data.get("best"))
             model_species, model_latin, _manual = _display_species(
                 detections_raw[best_index],
                 None,

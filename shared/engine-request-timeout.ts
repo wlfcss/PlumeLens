@@ -1,6 +1,15 @@
-/** Windows may still be initializing the frozen runtime and models after one minute. */
+/** Upper bound for one engine launch, including the Windows cold load. */
 export function engineStartupTimeout(platform?: string): number {
-  return platform === 'win32' ? 180_000 : 90_000
+  return platform === 'win32' ? 600_000 : 90_000
+}
+
+export function engineStartupDeadline(
+  platform: string,
+  startedAt: number,
+  lastProgressAt: number,
+): number {
+  const deadline = startedAt + engineStartupTimeout(platform)
+  return platform === 'win32' ? Math.min(deadline, lastProgressAt + 240_000) : deadline
 }
 
 /** Scanning or verifying RAW files can exceed a minute for a large photo folder. */

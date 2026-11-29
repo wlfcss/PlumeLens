@@ -368,7 +368,6 @@
       "filterBySpeciesHint": "Click to filter photos on the left",
       "clearSpeciesFilterHint": "Click again to clear species filter",
       "filterBySpeciesAria": "Filter photos by {{species}}",
-      "clearSpeciesFilterAria": "Clear {{species}} photo filter",
       "rarityBadge": {
         "protected1": "Class I",
         "protected2": "Class II",

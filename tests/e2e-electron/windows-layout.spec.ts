@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { engineStartupTimeout } from '../../shared/engine-request-timeout.js'
 import { launchApp, waitForEngineReady, REPO_ROOT } from './helpers/launch.js'
 
 test('Windows: native dark caption, actual CJK font and compact window layout', async () => {
@@ -8,7 +9,7 @@ test('Windows: native dark caption, actual CJK font and compact window layout', 
     process.platform !== 'win32' || !process.env.PLUMELENS_REVIEW_DATA_DIR,
     'Requires a Windows validation library',
   )
-  test.setTimeout(180_000)
+  test.setTimeout(engineStartupTimeout(process.platform) + 120_000)
   const scale = process.env.PLUMELENS_E2E_SCALE ?? '1'
   const { app, page } = await launchApp(process.env.PLUMELENS_REVIEW_DATA_DIR!, {
     extraArgs: [`--force-device-scale-factor=${scale}`],

@@ -77,6 +77,18 @@ def test_native_amd_initialization_failure_starts_compatible_cpu_session(monkeyp
     assert constructor.call_args.kwargs["providers"] == ["CPUExecutionProvider"]
 
 
+def test_directml_initialization_failure_retries_on_cpu(monkeypatch):
+    cpu_session = MagicMock()
+    constructor = MagicMock(side_effect=[RuntimeError("DirectML DLL load failed"), cpu_session])
+    monkeypatch.setattr(ort, "InferenceSession", constructor)
+
+    assert create_session("test.onnx", providers=["DmlExecutionProvider"]) is cpu_session
+    assert [call.kwargs["providers"] for call in constructor.call_args_list] == [
+        ["DmlExecutionProvider"],
+        ["CPUExecutionProvider"],
+    ]
+
+
 def test_coreml_mlprogram_options_and_cache_dir_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(
         ort, "get_available_providers", lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"]

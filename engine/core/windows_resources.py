@@ -7,6 +7,7 @@ import ctypes
 import os
 import sys
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self, TypeVar
 
@@ -91,16 +92,17 @@ def configure_windows(settings: Settings, *, native_gpu: bool = False) -> dict[s
         "onnx_threads": min(4, max(1, cpus // 2)),
     }
     gpu: dict[str, object] = {}
-    # Torch is already loaded by the model manager. Do not initialize a GPU
-    # runtime just to size the startup thread pool.
+    # The ONNX provider and PyTorch can use different devices. Only query
+    # PyTorch after it has actually initialized its own GPU runtime.
     torch = sys.modules.get("torch")
-    if native_gpu and torch is not None and torch.cuda.is_available():
-        properties = torch.cuda.get_device_properties(0)
-        gpu = {"name": properties.name, "memory_bytes": properties.total_memory}
-        if properties.total_memory < 6 * GIB:
-            defaults["analysis_concurrency"] = 1
-        elif properties.total_memory < 12 * GIB:
-            defaults["analysis_concurrency"] = min(2, defaults["analysis_concurrency"])
+    if native_gpu and torch is not None and torch.cuda.is_initialized():
+        with suppress(AssertionError, OSError, RuntimeError):
+            properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+            gpu = {"name": properties.name, "memory_bytes": properties.total_memory}
+            if properties.total_memory < 6 * GIB:
+                defaults["analysis_concurrency"] = 1
+            elif properties.total_memory < 12 * GIB:
+                defaults["analysis_concurrency"] = min(2, defaults["analysis_concurrency"])
     for name, value in defaults.items():
         if name not in settings.model_fields_set:
             # Preserve which fields the user supplied: a later provider-aware

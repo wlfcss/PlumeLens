@@ -12,6 +12,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  quality:
+    name: CI quality checks
+    uses: ./.github/workflows/ci.yml
+
   mac:
     name: macOS arm64
     uses: ./.github/workflows/mac-build.yml
@@ -26,7 +30,7 @@ jobs:
 
   publish:
     name: Publish coordinated GitHub Release
-    needs: [mac, windows]
+    needs: [quality, mac, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -55,11 +59,14 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           version="${tag#v}"
 
-          dmg="$(ls release/PlumeLens-*-arm64.dmg | head -n 1)"
+          dmg="release/PlumeLens-${version}-arm64.dmg"
           dmg_sha_file="${dmg}.sha256"
-          win_zip="$(ls release/PlumeLens-*-Windows-x64.zip | head -n 1)"
+          win_zip="release/PlumeLens-${version}-Windows-x64.zip"
           win_sha_file="${win_zip}.sha256"
 
+          for file in "$dmg" "$dmg_sha_file" "$win_zip" "$win_sha_file"; do
+            test -s "$file" || { printf 'Missing or empty release asset: %s\n' "$file" >&2; exit 1; }
+          done
           (cd release && sha256sum -c "$(basename "$dmg_sha_file")" && sha256sum -c "$(basename "$win_sha_file")")
 
           dmg_basename="$(basename "$dmg")"
@@ -101,12 +108,10 @@ jobs:
             echo "| Windows x64 | \`${win_basename}\` | \`${win_sha}\` |"
           } > release-notes.md
 
+          assets=("$dmg" "$dmg_sha_file" "$win_zip" "$win_sha_file")
           if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
             gh release edit "$tag" --title "PlumeLens ${version}" --notes-file release-notes.md
           else
-            gh release create "$tag" --verify-tag --title "PlumeLens ${version}" --notes-file release-notes.md
+            gh release create "$tag" "${assets[@]}" --verify-tag --title "PlumeLens ${version}" --notes-file release-notes.md
           fi
-          gh release upload "$tag" \
-            "$dmg" "$dmg_sha_file" \
-            "$win_zip" "$win_sha_file" \
-            --clobber

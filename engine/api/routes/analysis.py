@@ -219,20 +219,23 @@ async def start_batch(
                 status_code=409,
                 detail="Cannot force rerun while this library already has active analysis tasks",
             )
-        if not _has_active_tasks(existing_stats):
-            await clear_terminal_tasks(db, body.library_id)
+        async with db.transaction():
+            inserted = await enqueue_library(
+                db,
+                body.library_id,
+                current_pipeline_version=pipeline.pipeline_version,
+                force_rerun=body.force_rerun,
+                retry_stage_failures=body.retry_stage_failures,
+            )
+            if not _has_active_tasks(existing_stats) and (
+                inserted or not body.retry_stage_failures
+            ):
+                await clear_terminal_tasks(db, body.library_id)
 
-        # 传 pipeline_version 进 enqueue → 当前版本已分析过的 photo 跳过（去重）。
-        # 之前 bug：用户多次点开始分析（或 lifespan resume + 手动点）会让同一 photo
-        # 累积多个 task_queue 行 → 783 张照片产生 3173 个 task = 4× 膨胀。
-        # 现在按 (file_hash, pipeline_version) 单一来源去重。
-        inserted = await enqueue_library(
-            db,
-            body.library_id,
-            current_pipeline_version=pipeline.pipeline_version,
-            force_rerun=body.force_rerun,
-            retry_stage_failures=body.retry_stage_failures,
-        )
+        if body.retry_stage_failures and not inserted:
+            return AnalysisBatchResponse(
+                library_id=body.library_id, enqueued=0, stats=existing_stats
+            )
 
         stats = await get_stats(db, body.library_id)
         if _has_active_tasks(stats):

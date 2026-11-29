@@ -113,12 +113,17 @@ def create_session(path: str, *, providers: list) -> Any:
         except Exception as error:
             # A driver/provider update or damaged cache must not prevent startup.
             logger.warning("AMD GPU session unavailable; using CPU", error=str(error))
-            return create_session(path, providers=["CPUExecutionProvider"])
+        return create_session(path, providers=["CPUExecutionProvider"])
     if "DmlExecutionProvider" in names:
         options.enable_mem_pattern = False
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        session = ort.InferenceSession(path, sess_options=options, providers=providers)
-        return _SerializedSession(session)
+        try:
+            return _SerializedSession(
+                ort.InferenceSession(path, sess_options=options, providers=providers)
+            )
+        except Exception as error:
+            logger.warning("DirectML session unavailable; using CPU", path=path, error=str(error))
+        return create_session(path, providers=["CPUExecutionProvider"])
     cache_dir = _has_coreml_cache_dir(providers)
     if cache_dir:
         try:

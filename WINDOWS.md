@@ -2,14 +2,14 @@
 
 ## 安装便携版
 
-1. 从 [GitHub Releases](https://github.com/wlfcss/PlumeLens/releases) 下载对应版本的 `PlumeLens-<version>-Windows-x64.zip` 和 `.sha256` 校验文件到同一目录（以 `0.7.9` 为例）。
+1. 从 [GitHub Releases](https://github.com/wlfcss/PlumeLens/releases) 下载对应版本的 `PlumeLens-<version>-Windows-x64.zip` 和 `.sha256` 校验文件到同一目录（以 `0.7.10` 为例）。
 2. 在该目录打开 PowerShell，运行下面的命令。结果为 `True` 表示 ZIP 的 SHA-256 与发布值一致。
 3. 完整解压 ZIP，从解压目录运行 `PlumeLens.exe`。模型和运行库随包提供。
 
 > **升级与兼容说明**：便携包将数据库、缩略图与配置保存在用户应用数据目录（`%APPDATA%\PlumeLens` / `%LOCALAPPDATA%\PlumeLens`），替换新版本目录后历史图库、人工评级与物种修正会自动延续；增量执行「开始分析」默认跳过已有有效分析结果的照片，仅处理新增或变更原片。`0.7.9` 已升级 Electron 45 与新版 Python 依赖（仍锁定经过实测的 `onnxruntime-windowsml 1.30.1` 与 `windowsml 2.5.96`），Windows AMD 组合需随 CI/实机发版复验。
 
 ```powershell
-$zip = 'PlumeLens-0.7.9-Windows-x64.zip'
+$zip = 'PlumeLens-0.7.10-Windows-x64.zip'
 $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0]
 (Get-FileHash $zip -Algorithm SHA256).Hash -eq $expected
 ```
@@ -104,6 +104,8 @@ RAW 展示优先读取相机内嵌 JPEG，用 JPEG `draft()` 在解码阶段降�
 
 最初的闪退来自父进程检查：Python `os.kill(pid, 0)` 在 Windows 上会终止进程。已改用只读 Windows 进程句柄检查；退出通过 stdin 请求后端优雅关闭，超时才清理本应用拥有的进程树。[Python 官方语义](https://docs.python.org/3.11/library/os.html#os.kill)
 
+0.7.9 在部分机器上首次启动需要超过 180 秒。新版诊断日志用 `engine_startup_progress` 记录运行时导入、数据库、模型校验、ONNX、鸟种识别和端口监听等阶段。Windows 单次启动最多等待 10 分钟，单阶段停留 4 分钟即判定超时。DirectML 会话或 PyTorch GPU 初始化失败时会尝试 CPU。ONNX 或鸟种模型加载期间发生原生崩溃或超时时，应用会在旧进程退出后用全 CPU 模式重试一次。
+
 其他修复包括 Windows `.exe` 路径、UTF-8/中文/空格/单引号路径、盘符和 UNC 边界、缩略图缓存路径校验、RAW 缩略图 Enum 判断、RAW 解码纯 NumPy 原地转正（降低高像素原片峰值内存）、Windows 文件变更标识、批量请求超时、图库重复哈希请求、外部编辑器可执行文件发现与启动、以及硬件诊断探测合并为单次 PowerShell 批查询并统一使用系统绝对路径。修复同一毫秒写入多条分析历史时顺序不稳定的问题，保证最新历史排序稳定。
 
 ## 体积
@@ -166,6 +168,6 @@ Python 核心回归 **503 通过、1 跳过**，构建资产恢复检查 **4 通
 
 默认模型来源为本仓库的 `models-v4` Release、资产名 `plumelens-models-v4.tar.gz`。该包仅含未入 Git 的大模型，其他模型与元数据取自已检出的代码，两处资产均按仓库清单校验。可用仓库变量 `PLUMELENS_MODELS_RELEASE_TAG` / `PLUMELENS_MODELS_RELEASE_ASSET` 修改，或用 Secret `PLUMELENS_MODELS_URL` 指定下载地址。清单始终取自已检出的代码，下载包不能覆盖它。
 
-标准 GitHub 托管运行器没有 AMD 显卡，启动测试显式使用 CPU 后端；GPU 数值、性能与驱动兼容性由前述本机测试覆盖。构建时使用 `-InstallOnly` 跳过需要真实 GPU 的依赖基准测试；这不表示 GPU 验证已经通过。冻结后清理开发环境、归档前清理已复制的模型和中间目录，控制托管运行器的磁盘峰值。
+标准 GitHub 托管运行器没有 AMD 显卡。实包在含中文和空格的目录中运行，分别使用默认执行后端选择和显式 CPU，验证冷启动、真实照片分析与导出。GPU 数值、性能和驱动需要原生硬件复测。构建时使用 `-InstallOnly` 跳过硬件基准测试，冻结后清理开发环境与归档前的中间目录，控制托管运行器的磁盘峰值。
 
 CI 使用单独生成的测试图片检查分析、导出和界面流程；这些图片不计入前述 300 张实拍样本。包含无鸟图片的测试会显式启用“无鸟”筛选，避免依赖默认显示档位。

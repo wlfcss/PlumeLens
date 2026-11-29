@@ -199,20 +199,33 @@ def test_v11_sharpness_source_is_projected_and_compact_streamed_while_legacy_def
         recognition_state="recognized",
     )
     iqa_scores = {"clipiqa": 0.8, "hyperiqa": 0.6, "combined": 0.68}
+    selected_species = SpeciesCandidate(
+        canonical_sci="Alcedo atthis",
+        canonical_zh="普通翠鸟",
+        canonical_en="Common Kingfisher",
+        confidence=0.85,
+        recognition_state="recognized",
+    )
     detections = [
         BirdAnalysis(
             bbox=BoundingBox(x1=0, y1=0, x2=20, y2=20, confidence=0.95),
             quality=QualityScores(**iqa_scores, eye_sharpness=0.82, sharpness_source="eye"),
-            grade=QualityGrade.SELECT,
+            grade=QualityGrade.USABLE,
             species=species.canonical_zh,
             species_candidates=[species],
         ),
         BirdAnalysis(
             bbox=BoundingBox(x1=30, y1=0, x2=50, y2=20, confidence=0.88),
-            quality=QualityScores(**iqa_scores, eye_sharpness=0.51, sharpness_source="head"),
-            grade=QualityGrade.USABLE,
-            species=species.canonical_zh,
-            species_candidates=[species],
+            quality=QualityScores(
+                clipiqa=0.7,
+                hyperiqa=0.6,
+                combined=0.64,
+                eye_sharpness=0.51,
+                sharpness_source="head",
+            ),
+            grade=QualityGrade.SELECT,
+            species=selected_species.canonical_zh,
+            species_candidates=[selected_species],
         ),
         BirdAnalysis(
             bbox=BoundingBox(x1=60, y1=0, x2=80, y2=20, confidence=0.75),
@@ -225,7 +238,7 @@ def test_v11_sharpness_source_is_projected_and_compact_streamed_while_legacy_def
     v11_result = PipelineResult(
         photo_id="v11-bird",
         detections=detections,
-        best=detections[0],
+        best=detections[1],
         bird_count=len(detections),
         pipeline_version="v2-sharpness",
         duration_ms=10.0,
@@ -263,7 +276,7 @@ def test_v11_sharpness_source_is_projected_and_compact_streamed_while_legacy_def
         "input_revision": 0,
         "pipeline_version": v11_result.pipeline_version,
         "grade": QualityGrade.SELECT.value,
-        "quality_score": 0.68,
+        "quality_score": 0.64,
         "bird_count": len(detections),
         "species": None,
         "result_json": v11_result.model_dump_json(),
@@ -290,12 +303,13 @@ def test_v11_sharpness_source_is_projected_and_compact_streamed_while_legacy_def
         "result_json": json.dumps(legacy_payload),
     }
 
-    raw_v11_dets = json.loads(str(v11_row["result_json"]))["detections"]
-    archived = [
-        archive._build_detection_detail(i, detection, None, is_best=i == 0)
-        for i, detection in enumerate(raw_v11_dets)
-    ]
-    assert [bird.sharpness_source for bird in archived] == ["eye", "head", "none"]
+    archived = archive._photo_from_row(v11_row, [])
+    assert archived.best_detection is not None
+    assert archived.best_detection.index == 1
+    assert archived.best_detection.sharpness_source == "head"
+    assert archived.species_latin == selected_species.canonical_sci
+    assert archived.detections is not None
+    assert [bird.sharpness_source for bird in archived.detections] == ["eye", "head", "none"]
 
     for summary in (True, False):
         projected = library_projection.project_library_photos(
@@ -303,8 +317,11 @@ def test_v11_sharpness_source_is_projected_and_compact_streamed_while_legacy_def
         )
         v11_photo, legacy_photo = projected
         assert v11_photo.best_detection is not None
-        assert v11_photo.best_detection.sharpness_source == "eye"
+        assert v11_photo.best_detection.index == 1
+        assert v11_photo.best_detection.sharpness_source == "head"
+        assert v11_photo.species_latin == selected_species.canonical_sci
         assert v11_photo.detections is not None
+        assert [bird.is_best for bird in v11_photo.detections] == [False, True, False]
         assert [bird.sharpness_source for bird in v11_photo.detections] == ["eye", "head", "none"]
         assert legacy_photo.best_detection is not None
         assert legacy_photo.best_detection.sharpness_source is None

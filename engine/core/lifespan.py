@@ -19,6 +19,7 @@ from engine.core.config import settings
 from engine.core.database import Database
 from engine.core.imaging import configure_pil_decompression_bomb_guard
 from engine.core.logging import setup_logging
+from engine.core.startup import report_startup
 from engine.pipeline.manager import PipelineManager
 from engine.services.queue import mark_stuck_tasks_failed, recover_on_startup, reset_transient_tasks
 from engine.services.scene_grouper import regroup_library
@@ -456,6 +457,7 @@ async def _resource_heartbeat_loop(app: FastAPI, db: Database) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    report_startup("database")
     startup_t0 = time.perf_counter()
     # Startup — 提前确保 data_dir 存在，再 setup_logging 让文件日志落到 data_dir/logs/
     # 这样所有后续步骤（孤儿清理、模型加载、崩溃 traceback）都能进 engine.jsonl 文件。
@@ -526,6 +528,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     )
 
     # 断点续跑：把崩溃前残留的 processing 重置为 pending（不计 attempts）
+    report_startup("queue_recovery")
     recovered = await recover_on_startup(db)
     if recovered > 0:
         await logger.ainfo("Reset stale processing tasks", count=recovered)
@@ -547,9 +550,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         asyncio.create_task(_watch_parent(settings.parent_pid)) if settings.parent_pid else None
     )
 
-    # Print ready signal for Electron process manager to parse
-    print("PLUMELENS_READY", file=sys.stderr, flush=True)
-
+    report_startup("http_bind")
     yield
 
     async def _await_cancelled_task(task: asyncio.Task[Any], name: str) -> None:

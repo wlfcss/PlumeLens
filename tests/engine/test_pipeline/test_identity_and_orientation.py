@@ -191,7 +191,9 @@ async def test_backbone_config_is_in_loaded_pipeline_identity(monkeypatch, tmp_p
     classifier = SimpleNamespace(
         device="cpu", _dtype=torch.float32, num_classes=3, policy_name="test"
     )
-    monkeypatch.setattr(manager, "SpeciesClassifier", lambda **kwargs: classifier)
+    monkeypatch.setattr(
+        "engine.pipeline.species.load_species_classifier", lambda **kwargs: classifier
+    )
     first = PipelineManager(Settings(models_dir=tmp_path))
     await first.initialize()
     assert "dinov3_species_v4_config" in first.version_descriptor["assets"]

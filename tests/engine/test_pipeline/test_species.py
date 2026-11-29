@@ -18,6 +18,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 import torch.nn as nn
+from engine.pipeline import species
 from engine.pipeline.species import (
     DEFAULT_IMAGE_SIZE,
     IMAGENET_MEAN,
@@ -28,6 +29,45 @@ from engine.pipeline.species import (
     expand_bbox_to_square,
     preprocess_for_dinov3,
 )
+
+
+@pytest.mark.parametrize(
+    ("arch", "requested", "expected"),
+    [("gfx1010", "auto", "cpu"), ("gfx1100:sramecc-", "auto", "cuda"), ("gfx1100", "cpu", "cpu")],
+)
+def test_windows_rocm_uses_only_architectures_in_the_runtime(
+    monkeypatch, arch, requested, expected
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(species.sys, "platform", "win32")
+    monkeypatch.setattr(torch.version, "hip", "7.14.1")
+    monkeypatch.setattr(torch.cuda, "is_available", probe)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda index: SimpleNamespace(gcnArchName=arch)
+    )
+    monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: ["gfx1100"])
+
+    assert species._windows_species_device(requested) == expected
+    assert probe.call_count == (0 if requested == "cpu" else 1)
+
+
+def test_windows_species_gpu_initialization_exception_retries_on_cpu(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    classifier = Mock()
+    constructor = Mock(side_effect=[RuntimeError("GPU driver failed"), classifier])
+    monkeypatch.setattr(species.sys, "platform", "win32")
+    monkeypatch.setattr(species, "_windows_species_device", lambda _: "cuda")
+    monkeypatch.setattr(species, "SpeciesClassifier", constructor)
+
+    assert species.load_species_classifier(
+        deploy_dir=tmp_path, device="auto", top_k=5, min_confidence=0.01
+    ) is classifier
+    assert [call.kwargs["device"] for call in constructor.call_args_list] == ["cuda", "cpu"]
 
 
 class TestExpandBboxToSquare:

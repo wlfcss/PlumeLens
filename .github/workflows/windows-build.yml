@@ -85,9 +85,12 @@ jobs:
         run: |
           & $env:PLUMELENS_PYTHON -m pytest `
             tests/engine/test_core/test_parent_liveness.py `
+            tests/engine/test_core/test_server_shutdown.py `
             tests/engine/test_core/test_windows_resources.py `
             tests/engine/test_core/test_windows_runtime_policy.py `
-            tests/engine/test_pipeline/test_windows_gpu.py
+            tests/engine/test_pipeline/test_windows_gpu.py `
+            tests/engine/test_pipeline/test_species.py `
+            tests/engine/test_pipeline/test_runtime.py::test_directml_initialization_failure_retries_on_cpu
           if ($LASTEXITCODE -ne 0) { throw 'Windows-specific unit tests failed' }
 
       - name: Restore and verify reviewed model assets
@@ -163,7 +166,7 @@ jobs:
     name: Smoke test packaged Windows app
     needs: build
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       GPU_TARGET: ${{ inputs.gpu_target || 'gfx1100' }}
     steps:
@@ -192,17 +195,27 @@ jobs:
           path: release
 
       - name: Verify ZIP checksum, unpack & prepare deterministic smoke photos
+        id: prepare_smoke
         shell: pwsh
         run: |
           $archive = Get-Item release/PlumeLens-*-Windows-x64.zip
           $report = Get-Content release/windows-package-verification.json -Raw | ConvertFrom-Json
           if ((Get-FileHash $archive.FullName).Hash -ne $report.archive_sha256) { throw 'Downloaded ZIP checksum mismatch' }
-          7z x $archive.FullName -orelease/win-unpacked -y | Out-Null
+          $installDir = Join-Path $PWD 'release\鉴翎 Windows'
+          7z x $archive.FullName "-o$installDir" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'Package extraction failed' }
+          "PLUMELENS_APP_PATH=$(Join-Path $installDir 'PlumeLens.exe')" >> $env:GITHUB_ENV
           uv run --with pillow python tests/e2e-electron/fixtures/generate_photos.py
+          if ($LASTEXITCODE -ne 0) { throw 'Smoke photo preparation failed' }
+
+      - name: Run packaged smoke with default provider selection
+        env:
+          PLUMELENS_SMOKE_PHOTO_LIMIT: '1'
+        run: npx playwright test --config tests/e2e-electron/playwright.config.ts packaged-smoke.spec.ts
           if ($LASTEXITCODE -ne 0) { throw 'Fixture generation failed' }
 
       - name: Run packaged smoke specs on CPU
+        if: ${{ !cancelled() && steps.prepare_smoke.outcome == 'success' }}
         env:
           OMP_NUM_THREADS: '4'
           MKL_NUM_THREADS: '4'

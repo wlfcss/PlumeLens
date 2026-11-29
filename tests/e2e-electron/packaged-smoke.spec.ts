@@ -11,6 +11,7 @@
 import { expect, test } from '@playwright/test'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { engineStartupTimeout } from '../../shared/engine-request-timeout.js'
 import {
   FIXTURE_PHOTOS_DIR,
   callEngine,
@@ -23,7 +24,11 @@ import {
 } from './helpers/launch.js'
 
 test('Packaged app: real inference, thumbnails, offline artwork, export and clean shutdown', async () => {
-  test.setTimeout(process.env.CI ? 600_000 : 240_000)
+  test.setTimeout(
+    process.platform === 'win32'
+      ? 2 * engineStartupTimeout(process.platform) + 600_000
+      : process.env.CI ? 600_000 : 240_000,
+  )
 
   const dataDir = makeTmpDataDir()
   const baseFixtureDir = process.env.PLUMELENS_TEST_PHOTOS || FIXTURE_PHOTOS_DIR

@@ -19,20 +19,9 @@ from __future__ import annotations
 
 import multiprocessing
 import os
-import socket
 import sys
 import threading
-
-
-def _find_free_port(host: str) -> int:
-    """Bind a socket to port 0 to have the kernel pick a free port, then close it.
-
-    Small race window between close and uvicorn re-bind — for a single-user desktop
-    app this is acceptable and simpler than passing a socket handle to uvicorn.
-    """
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((host, 0))
-        return int(s.getsockname()[1])
+from socket import socket
 
 
 def main() -> None:
@@ -45,23 +34,30 @@ def main() -> None:
         prepare_gpu([value for value in sys.argv[1:] if value != "--prepare-windows-gpu"])
         return
 
-    host = os.environ.get("PLUMELENS_HOST", "127.0.0.1")
-    # PLUMELENS_PORT=0 或未设 → 随机端口；Electron 主进程从 stdout 读
-    requested = int(os.environ.get("PLUMELENS_PORT", "0"))
-    port = requested if requested > 0 else _find_free_port(host)
+    from engine.core.startup import report_startup
 
-    # 提前把端口打到 stdout，让 Electron 进程管理器能在 uvicorn 完全启动前
-    # 就拿到端口（简化握手协议）
-    print(f"PLUMELENS_PORT {port}", flush=True)
-
+    report_startup("server_import")
     # 延迟 import uvicorn — freeze_support 必须先于任何会 spawn 子进程的代码
     import uvicorn
 
-    server = uvicorn.Server(
+    class EngineServer(uvicorn.Server):
+        async def startup(self, sockets: list[socket] | None = None) -> None:
+            if self.should_exit:
+                return
+            await super().startup(sockets)
+            if self.started and not self.should_exit:
+                # Let the OS bind port 0 in Uvicorn itself. Report the bound port
+                # only after lifespan and socket setup have both succeeded.
+                listeners = self.servers[0].sockets
+                assert listeners
+                print(f"PLUMELENS_PORT {listeners[0].getsockname()[1]}", flush=True)
+                print("PLUMELENS_READY", flush=True)
+
+    server = EngineServer(
         uvicorn.Config(
             "engine.main:app",
-            host=host,
-            port=port,
+            host=os.environ.get("PLUMELENS_HOST", "127.0.0.1"),
+            port=int(os.environ.get("PLUMELENS_PORT", "0")),
             log_level=os.environ.get("PLUMELENS_LOG_LEVEL", "info").lower(),
             access_log=False,
             workers=1,  # 显式单进程；Electron 子进程模型不需要多 worker
@@ -75,18 +71,20 @@ def main() -> None:
     def watch_stdin() -> None:
         if sys.stdin is None:
             return
-        pending = b""
-        while True:
-            chunk = os.read(sys.stdin.fileno(), 1024)
-            if not chunk:
-                break
-            pending = (pending + chunk)[-128:]
-            if b"PLUMELENS_SHUTDOWN" in pending:
-                break
+        try:
+            pending = b""
+            while True:
+                chunk = os.read(sys.stdin.fileno(), 1024)
+                if not chunk:
+                    break
+                pending = (pending + chunk)[-128:]
+                if b"PLUMELENS_SHUTDOWN" in pending:
+                    break
+        except OSError:
+            pass  # The pipe can close while Windows is reading it.
         server.should_exit = True
 
     if os.environ.get("PLUMELENS_PARENT_PID") and sys.stdin is not None:
-        server.config.load()
         threading.Thread(target=watch_stdin, name="electron-lifeline", daemon=True).start()
     server.run()
 

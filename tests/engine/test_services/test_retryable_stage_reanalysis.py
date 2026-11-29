@@ -311,3 +311,24 @@ async def test_batch_retry_reanalyzes_only_eligible_photos(
     assert await _queued_photos(db) == {"retry"}
     assert await get_active_result(db, "healthy") == _result("healthy", HEALTHY)
     assert await get_active_result(db, "retry") == _result("retry", HEALTHY)
+
+
+async def test_batch_retry_without_candidates_preserves_terminal_tasks(
+    batch_client: tuple[AsyncClient, MagicMock], db: Database, tmp_path: Path
+) -> None:
+    client, pipeline = batch_client
+    await _add_photo(db, tmp_path, "completed", HEALTHY)
+    assert await enqueue_photos(db, LIBRARY, ["completed"]) == 1
+    async with db.transaction() as conn:
+        await conn.execute("UPDATE task_queue SET status='completed' WHERE photo_id='completed'")
+
+    response = await client.post(
+        "/analysis/batch",
+        json={"library_id": LIBRARY, "retry_stage_failures": True},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["enqueued"] == 0
+    assert response.json()["stats"]["completed"] == 1
+    assert await _queued_photos(db) == {"completed"}
+    pipeline.analyze.assert_not_awaited()

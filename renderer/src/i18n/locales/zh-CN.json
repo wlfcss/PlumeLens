@@ -368,7 +368,6 @@
       "filterBySpeciesHint": "点击快捷筛选左侧照片",
       "clearSpeciesFilterHint": "再次点击取消该鸟种筛选",
       "filterBySpeciesAria": "按 {{species}} 筛选左侧照片",
-      "clearSpeciesFilterAria": "取消 {{species}} 的照片筛选",
       "rarityBadge": {
         "protected1": "一级保护",
         "protected2": "二级保护",

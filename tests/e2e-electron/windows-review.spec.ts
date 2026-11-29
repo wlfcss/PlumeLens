@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { join } from 'node:path'
+import { engineStartupTimeout } from '../../shared/engine-request-timeout.js'
 import { launchApp, waitForEngineReady, callEngine, REPO_ROOT } from './helpers/launch.js'
 
 test('Windows: real library filters, full preview, keyboard grading and restore', async () => {
@@ -7,7 +8,7 @@ test('Windows: real library filters, full preview, keyboard grading and restore'
     process.platform !== 'win32' || !process.env.PLUMELENS_REVIEW_DATA_DIR,
     'Requires the isolated 300-photo validation library',
   )
-  test.setTimeout(180_000)
+  test.setTimeout(engineStartupTimeout(process.platform) + 120_000)
   const dataDir = process.env.PLUMELENS_REVIEW_DATA_DIR!
   const libraryId = process.env.PLUMELENS_REVIEW_LIBRARY_ID!
   const { app, page } = await launchApp(dataDir)

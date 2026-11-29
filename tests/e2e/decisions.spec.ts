@@ -1713,9 +1713,24 @@ test.describe('Photo decision flow (mock backend)', () => {
       'src',
       /^plumelens:/,
     )
-    await report.locator('.shooting-achievement-card').filter({ hasText: '须浮鸥' }).first().click()
-    await expect(page.getByTestId('species-detail-popover')).toBeVisible()
-    await page.getByTestId('species-detail-popover').getByRole('button', { name: '关闭' }).click()
+    const filter = report.getByRole('button', { name: '按 须浮鸥 筛选左侧照片' })
+    await filter.focus()
+    await filter.press('Space')
+    await expect(filter).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.locator('.photo-preview')).toHaveCount(1)
+    await expect(page.getByRole('dialog', { name: '须浮鸥 鸟种资料' })).toBeHidden()
+
+    const info = report.getByRole('button', { name: '须浮鸥 鸟种资料' })
+    await info.focus()
+    await info.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '须浮鸥 鸟种资料' })
+    await expect(dialog).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden()
+    await expect(info).toBeFocused()
+    await report.getByRole('button', { name: '清除筛选' }).click()
+    await expect(filter).toHaveAttribute('aria-pressed', 'false')
+    await expect(page.locator('.photo-preview')).toHaveCount(3)
 
     await page.locator('.photo-preview').first().click()
     await expect(page.locator('.inspector-species')).toContainText('池鹭')

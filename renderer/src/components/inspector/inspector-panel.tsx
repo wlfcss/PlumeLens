@@ -643,11 +643,10 @@ function ShootingAchievementCard({
         <button
           aria-label={
             canFilter
-              ? isFiltered
-                ? t('selection.report.clearSpeciesFilterAria', { species: item.name })
-                : t('selection.report.filterBySpeciesAria', { species: item.name })
+              ? t('selection.report.filterBySpeciesAria', { species: item.name })
               : t('speciesDetail.dialogLabel', { species: item.name })
           }
+          aria-haspopup={canFilter ? undefined : 'dialog'}
           aria-pressed={canFilter ? isFiltered : undefined}
           className="shooting-achievement-card__main"
           data-testid="shooting-achievement-filter-button"
@@ -710,6 +709,7 @@ function ShootingAchievementCard({
           ) : null}
         </button>
         <button
+          aria-haspopup="dialog"
           aria-label={t('speciesDetail.dialogLabel', { species: item.name })}
           className="shooting-achievement-card__info"
           data-testid="shooting-achievement-info-button"

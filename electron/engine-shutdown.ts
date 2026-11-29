@@ -24,12 +24,12 @@ export function forceTerminateEngineTreeSync(pid: number, platform = process.pla
   }
 }
 
-function forceTerminateEngineTreeAsync(pid: number, onDone: () => void): void {
+function forceTerminateEngineTreeAsync(pid: number, onDone: (error: Error | null) => void): void {
   execFile(
     windowsTaskkillPath(),
     ['/PID', String(pid), '/T', '/F'],
     { windowsHide: true, timeout: 5_000 },
-    () => onDone(),
+    (error) => onDone(error),
   )
 }
 
@@ -65,8 +65,16 @@ export function terminateEngine(
             }
             proc.stdin.end('PLUMELENS_SHUTDOWN\n')
           } else {
-            forceTerminateEngineTreeAsync(proc.pid!, () => {
-              if (proc.exitCode !== null || proc.signalCode !== null) finish()
+            forceTerminateEngineTreeAsync(proc.pid!, (error) => {
+              if (proc.exitCode !== null || proc.signalCode !== null) {
+                finish()
+              } else if (error) {
+                try {
+                  proc.kill('SIGKILL')
+                } catch {
+                  finish()
+                }
+              }
             })
           }
         } catch {
@@ -91,7 +99,7 @@ export function terminateEngine(
       }
       onForced()
       // Keep the application exit path bounded if the OS cannot reap the child.
-      forcedTimer = setTimeout(finish, 2_000)
+      forcedTimer = setTimeout(finish, platform === 'win32' ? 7_000 : 2_000)
       signal('SIGKILL')
     }, graceMs)
     proc.once('exit', finish)

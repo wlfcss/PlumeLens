@@ -1,4 +1,4 @@
-import { ChildProcess, spawn } from 'child_process'
+import { type ChildProcess, spawn } from 'node:child_process'
 import { randomBytes } from 'crypto'
 import { EventEmitter } from 'events'
 import {
@@ -13,19 +13,17 @@ import {
 import { app } from 'electron'
 import { join } from 'path'
 import { readUserSettings } from './user-settings'
-import { EngineStartupProtocol } from './engine-startup-protocol'
-import { engineStartupTimeout } from '../shared/engine-request-timeout'
+import { EngineStartupProtocol, type EngineStartupStage } from './engine-startup-protocol'
+import { engineStartupDeadline } from '../shared/engine-request-timeout'
 import { terminateEngine } from './engine-shutdown'
 import { getClientLogger, getScopedLogger } from './logger'
 
 /**
  * 拉起并守护 Python engine 子进程。
  *
- * Dev：`uv run uvicorn engine.main:app --port 0`（uvicorn 直接打 stderr）
- * Prod：PyInstaller frozen binary `plumelens-engine`（自己 stdout 打印 `PLUMELENS_PORT <n>`）
+ * Dev：`uv run python -m engine`。Prod：PyInstaller frozen `plumelens-engine`。
  *
- * 端口握手协议：engine 启动后会打印 `PLUMELENS_PORT <n>`（stdout），收到即可知道
- * 实际监听端口；不依赖 uvicorn 的 banner 文本（更稳定，frozen 下 uvicorn 输出格式可能变）。
+ * 引擎以 `PLUMELENS_STARTUP <stage>` 报告启动阶段，监听成功后发送端口和 READY。
  *
  * 日志持久化（仅在用户开启本地日志后落盘）：
  * - engine 子进程 stderr → logs/engine.stderr.{startup_ts}.log（每次启动新文件，
@@ -38,7 +36,12 @@ import { getClientLogger, getScopedLogger } from './logger'
 
 const MAX_STARTUP_LOGS = 10
 const MAX_STDERR_LOG_BYTES = 10 * 1024 * 1024 // 10 MB cap per engine spawn
-const ENGINE_READY_TIMEOUT_MS = engineStartupTimeout(process.platform)
+const WINDOWS_PROVIDER_ENV = [
+  'PLUMELENS_YOLO_PROVIDER',
+  'PLUMELENS_POSE_PROVIDER',
+  'PLUMELENS_IQA_PROVIDER',
+  'PLUMELENS_SPECIES_PROVIDER',
+] as const
 
 interface StderrLogState {
   stream: WriteStream | null
@@ -347,11 +350,15 @@ export class ProcessManager extends EventEmitter {
       ...(sessionId ? { PLUMELENS_SESSION_ID: sessionId } : {}),
     }
 
-    // graceful degrade: 已经决定切 CPU 后,后续每次 spawn 都强制传这个 env。
-    // engine 的 Settings.species_provider 会从 PLUMELENS_SPECIES_PROVIDER 读。
+    // Windows has independent native providers. A recovery launch bypasses all of them.
     if (this.speciesDevice === 'cpu') {
-      env.PLUMELENS_SPECIES_PROVIDER = 'cpu'
+      const providers =
+        process.platform === 'win32'
+          ? WINDOWS_PROVIDER_ENV
+          : (['PLUMELENS_SPECIES_PROVIDER'] as const)
+      for (const name of providers) env[name] = 'cpu'
     }
+    const allWindowsProvidersCpu = WINDOWS_PROVIDER_ENV.every((name) => env[name] === 'cpu')
 
     // 用户自带的 reverse geocoding API keys — 通过 user-settings 模块读,内部走
     // safeStorage 异步解密(macOS Keychain / Win DPAPI / Linux libsecret)。注入 env
@@ -408,7 +415,7 @@ export class ProcessManager extends EventEmitter {
     // detached: true + 后续按进程组 kill (-pid) → 杀掉整个 engine 子树（含 torch /
     // transformers / pyarrow 内部 spawn 的 helper 进程）。否则 SIGTERM 只杀主进程，
     // helper（如 multiprocessing resource_tracker）会成为孤儿继续吃 RAM。
-    const spawnStartedAt = Date.now()
+    const spawnStartedAt = performance.now()
     this.writeElectronLog('engine_spawn', 'info', {
       dev: isDev,
       speciesDevice: this.speciesDevice,
@@ -454,44 +461,70 @@ export class ProcessManager extends EventEmitter {
       closeStderrStream()
     })
 
-    const protocol = new EngineStartupProtocol((url) => {
-      if (this.process !== proc || this.url || this.stopped) return
+    let stage: EngineStartupStage | 'bootloader' = 'bootloader'
+    let stageStartedAt = spawnStartedAt
+    const protocol = new EngineStartupProtocol(
+      (url) => {
+        if (this.process !== proc || this.url || this.stopped) return
+        this.clearReadyTimer(proc)
+        this.url = url
+        this.restartCount = 0
+        const startupMs = Math.round(performance.now() - spawnStartedAt)
+        getClientLogger()?.log({
+          level: 'info',
+          process: 'main',
+          scope: 'engine-pm',
+          category: 'task_metric',
+          event: 'engine_startup_timing',
+          meta: {
+            stages_ms: { engine_spawn_to_ready: startupMs },
+            speciesDevice: this.speciesDevice,
+            dev: isDev,
+          },
+        })
+        this.emit('ready', url)
+        this.startHealthCheck()
+      },
+      (nextStage) => {
+        const now = performance.now()
+        this.writeElectronLog('engine_startup_progress', 'info', {
+          stage: nextStage,
+          previousStage: stage,
+          previousStageMs: Math.round(now - stageStartedAt),
+          elapsedMs: Math.round(now - spawnStartedAt),
+        })
+        stage = nextStage
+        stageStartedAt = now
+        scheduleReadyTimeout()
+      },
+    )
+    const scheduleReadyTimeout = (): void => {
       this.clearReadyTimer(proc)
-      this.url = url
-      this.restartCount = 0
-      const startupMs = Date.now() - spawnStartedAt
-      getClientLogger()?.log({
-        level: 'info',
-        process: 'main',
-        scope: 'engine-pm',
-        category: 'task_metric',
-        event: 'engine_startup_timing',
-        meta: {
-          stages_ms: { engine_spawn_to_ready: startupMs },
-          speciesDevice: this.speciesDevice,
-          dev: isDev,
+      const deadline = engineStartupDeadline(process.platform, spawnStartedAt, stageStartedAt)
+      const timer = setTimeout(
+        () => {
+          if (this.readyTimer?.proc !== proc || this.process !== proc || this.url || this.stopped)
+            return
+          this.readyTimer = null
+          const now = performance.now()
+          this.writeElectronLog('engine_startup_timeout', 'warn', {
+            stage,
+            elapsedMs: Math.round(now - spawnStartedAt),
+            stageMs: Math.round(now - stageStartedAt),
+            pendingPort: protocol.getPort(),
+            allWindowsProvidersCpu,
+          })
+          writeStderr(`\n# === startup timeout @ ${new Date().toISOString()} stage=${stage} ===\n`)
+          if (this.retryWindowsStartup(stage, allWindowsProvidersCpu, null, 'STARTUP_TIMEOUT'))
+            return
+          void this.killCurrentProcess('startup timeout')
+          this.emit('error', `Engine 启动超时（${stage}），请打开诊断日志查看详情。`)
         },
-      })
-      this.emit('ready', url)
-      this.startHealthCheck()
-    })
-    const readyTimer = setTimeout(() => {
-      if (this.readyTimer?.proc === proc) this.readyTimer = null
-      if (this.process !== proc || this.url) return
-      const discoveredPort = protocol.getPort()
-      const pendingUrl = discoveredPort ? `http://127.0.0.1:${discoveredPort}` : 'none'
-      const message = `Engine 启动超时（${Math.round(ENGINE_READY_TIMEOUT_MS / 1000)} 秒内未就绪），请打开诊断日志查看模型加载或初始化卡死原因。`
-      this.writeElectronLog(
-        `engine startup timeout waiting for PLUMELENS_READY pendingUrl=${pendingUrl}`,
+        Math.max(0, deadline - performance.now()),
       )
-      writeStderr(
-        `\n# === startup timeout @ ${new Date().toISOString()} pendingUrl=${pendingUrl} ===\n`,
-      )
-      void this.killCurrentProcess('startup timeout')
-      this.url = null
-      this.emit('error', message)
-    }, ENGINE_READY_TIMEOUT_MS)
-    this.readyTimer = { proc, timer: readyTimer }
+      this.readyTimer = { proc, timer }
+    }
+    scheduleReadyTimeout()
     const clearReadyTimer = (): void => this.clearReadyTimer(proc)
     const handleChunk = (stream: 'stdout' | 'stderr', data: Buffer): void => {
       writeStderr(data)
@@ -522,7 +555,7 @@ export class ProcessManager extends EventEmitter {
       const wasReady = this.url !== null
       this.url = null
       this.process = null
-      this.writeElectronLog(`engine exit code=${code} signal=${signal} wasReady=${wasReady}`)
+      this.writeElectronLog('engine_exit', 'info', { code, signal, wasReady, stage })
 
       // 1) 应用关闭中(cmd-Q / before-quit) — stop() 发 SIGTERM 后 exit 异步到达,
       //    不该报"崩溃"给 renderer(banner 误闪 + totalCrashes 误增)。
@@ -548,10 +581,10 @@ export class ProcessManager extends EventEmitter {
           })
         }
         this.handleCrash()
-      } else if (abnormal) {
-        // 启动期 fail(端口未广播) → 立即报错,UI 显示致命错误
+      } else if (!wasReady) {
+        if (this.retryWindowsStartup(stage, allWindowsProvidersCpu, code, signal)) return
         const reason = signal !== null ? `signal=${signal}` : `exit=${code}`
-        this.emit('error', `Engine 启动失败 (${reason})`)
+        this.emit('error', `Engine 启动失败 (${stage}, ${reason})`)
       }
     })
 
@@ -562,11 +595,10 @@ export class ProcessManager extends EventEmitter {
       // ENOENT(binary 不存在) / EACCES 之类 — 'error' 触发后 'exit' 不一定到。
       // 必须主动清状态:否则 this.process 还指向僵死引用,下次 start() 跳过 logsDir
       // 设置等小问题倒不致命,但 stopHealthCheck 必须做(否则 health interval 仍跑)。
-      if (this.process === proc) {
-        this.process = null
-        this.url = null
-        this.stopHealthCheck()
-      }
+      if (this.process !== proc || this.stopped) return
+      this.process = null
+      this.url = null
+      this.stopHealthCheck()
       this.emit('error', `Engine spawn 失败: ${err.message}`)
     })
   }
@@ -605,8 +637,9 @@ export class ProcessManager extends EventEmitter {
         maxRestarts: this.maxRestarts,
       })
       const stopped = this.killCurrentProcess('settings changed, restart')
-      await Promise.all([stopped, ...this.terminating.values()])
+      await Promise.all([stopped, ...this.terminating.values(), this.startInFlight])
       if (this.stopped) return
+      if (!this.canRelaunch()) return
       this.restartCount = 0
       await this.start()
     } finally {
@@ -642,6 +675,41 @@ export class ProcessManager extends EventEmitter {
     return pending
   }
 
+  private retryWindowsStartup(
+    stage: EngineStartupStage | 'bootloader',
+    alreadyCpu: boolean,
+    code: number | null,
+    signal: string | null,
+  ): boolean {
+    if (
+      process.platform !== 'win32' ||
+      alreadyCpu ||
+      (stage !== 'onnx_models' && stage !== 'species')
+    )
+      return false
+
+    this.emit('crashed', { code, signal, restartCount: 1, maxRestarts: this.maxRestarts })
+    this.enableCpuFallback()
+    this.handleCrash()
+    return true
+  }
+
+  private enableCpuFallback(): void {
+    if (this.speciesDevice === 'cpu') return
+    this.speciesDevice = 'cpu'
+    this.writeElectronLog('engine_cpu_fallback', 'warn', {
+      allProviders: process.platform === 'win32',
+    })
+    this.emit('cpu-fallback')
+  }
+
+  private canRelaunch(): boolean {
+    if (process.platform !== 'win32' || this.getEnginePids().length === 0) return true
+    this.writeElectronLog('engine_restart_previous_process_still_running', 'error')
+    this.emit('error', 'Windows 后端进程未退出，无法安全重启。')
+    return false
+  }
+
   private handleCrash(): void {
     // 已经 stop 了就不再重启，避免应用关闭过程中残留 timer fire 出孤儿
     if (this.stopped) return
@@ -655,13 +723,7 @@ export class ProcessManager extends EventEmitter {
     // totalCrashCount 永不重置(restartCount 会在 ready 后清 0,不能用)。
     // 一旦切了就不会切回 — 避免反复重启 / 用户继续看到崩溃。
     this.totalCrashCount++
-    if (this.speciesDevice === 'auto' && this.totalCrashCount >= this.cpuFallbackThreshold) {
-      this.speciesDevice = 'cpu'
-      this.writeElectronLog(
-        `graceful degrade: switching species inference to CPU (totalCrashes=${this.totalCrashCount})`,
-      )
-      this.emit('cpu-fallback')
-    }
+    if (this.totalCrashCount >= this.cpuFallbackThreshold) this.enableCpuFallback()
 
     const delays = [2000, 5000, 10000]
     if (this.restartCount < this.maxRestarts) {
@@ -676,7 +738,9 @@ export class ProcessManager extends EventEmitter {
         this.restartTimer = null
         if (this.stopped || generation !== this.lifecycleGeneration) return
         void terminated.then(() => {
-          if (!this.stopped && generation === this.lifecycleGeneration) return this.start()
+          if (!this.stopped && generation === this.lifecycleGeneration && this.canRelaunch()) {
+            return this.start()
+          }
         })
       }, delay)
     } else {

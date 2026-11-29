@@ -33,6 +33,7 @@ from engine.services import archive_cache
 from engine.services.decisions import SpeciesOverride, SpeciesOverrideRecord
 from engine.services.geo_constants import UNRESOLVED_COUNTRY
 from engine.services.gps import parse_gps_from_exif
+from engine.services.library_projection import persisted_best_detection_index
 
 router = APIRouter(prefix="/archive", tags=["archive"])
 
@@ -174,14 +175,6 @@ def _resolve_shot_at(row: Any) -> str:
     if row["file_mtime"] is not None:
         return str(row["file_mtime"])
     return str(row["created_at"])
-
-
-def _detection_score(detection: dict[str, Any]) -> float:
-    quality = detection.get("quality") or {}
-    try:
-        return float(quality.get("combined", -1))
-    except Exception:
-        return -1.0
 
 
 def _display_species(
@@ -388,10 +381,7 @@ def _photo_from_row(row: Any, overrides: list[SpeciesOverrideRecord]) -> PhotoRo
     species_source = "none"
 
     if detections:
-        best_index = max(
-            range(len(detections)),
-            key=lambda i: _detection_score(detections[i]),
-        )
+        best_index = persisted_best_detection_index(detections, result.get("best"))
         matched = _match_overrides_to_detections(detections, overrides)
         details = [
             _build_detection_detail(i, d, matched.get(i), i == best_index)
@@ -400,9 +390,11 @@ def _photo_from_row(row: Any, overrides: list[SpeciesOverrideRecord]) -> PhotoRo
         if details:
             best_detail = details[min(best_index, len(details) - 1)]
             best = BestDetection(
+                index=best_detail.index,
                 bbox=best_detail.bbox,
                 pose=best_detail.pose,
                 quality=best_detail.quality,
+                sharpness_source=best_detail.sharpness_source,
                 species=best_detail.species,
                 species_latin=best_detail.species_latin,
                 species_english=best_detail.species_english,

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+import structlog
 import torch
 import torch.nn as nn
 from numpy.typing import NDArray
@@ -36,18 +37,20 @@ from PIL import Image
 from engine.core.gpu import WINDOWS_GPU_LOCK
 from engine.core.manifest import verify_manifest
 from engine.pipeline.models import SpeciesCandidate
+from engine.pipeline.preprocess import (
+    BBOX_MARGIN as BBOX_MARGIN,
+)
+from engine.pipeline.preprocess import (
+    DEFAULT_IMAGE_SIZE,
+    IMAGENET_MEAN,
+    IMAGENET_STD,
+)
+from engine.pipeline.preprocess import (
+    expand_bbox_to_square as expand_bbox_to_square,
+)
 
 RecognitionState = Literal["recognized", "uncertain", "unrecognized"]
-
-# ImageNet 标准化（与 DINOv3 训练一致）
-IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
-IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
-
-# 单尺度 384×384 — v4 LoRA/reject 训练口径
-DEFAULT_IMAGE_SIZE = 384
-
-# Bbox margin 与 v4 训练/导出口径一致
-BBOX_MARGIN = 0.15
+logger = structlog.get_logger()
 
 # Top-K 展示下限；最终是否自动入物种结论由 v4 calibration policy 决定。
 DEFAULT_MIN_CONFIDENCE: float = 0.01
@@ -102,60 +105,6 @@ class SpeciesPolicy:
         ):
             return "recognized"
         return "uncertain"
-
-
-def expand_bbox_to_square(
-    xc_norm: float,
-    yc_norm: float,
-    w_norm: float,
-    h_norm: float,
-    image_w: int,
-    image_h: int,
-    margin: float = BBOX_MARGIN,
-    min_side_frac: float = 0.0,
-) -> tuple[int, int, int, int]:
-    """YOLO bbox（归一化）→ v4 训练同口径的原图像素空间方形 crop。
-
-    dino v4 使用 pixel bbox + 15% margin，再 Resize(384)+CenterCrop(384)。
-    `min_side_frac` 仅保留为 legacy fallback；v4 默认配置为 0，不强制把小鸟裁切放大。
-    """
-    x1 = (xc_norm - w_norm / 2.0) * image_w
-    x2 = (xc_norm + w_norm / 2.0) * image_w
-    y1 = (yc_norm - h_norm / 2.0) * image_h
-    y2 = (yc_norm + h_norm / 2.0) * image_h
-    x1, x2 = sorted((max(0.0, x1), min(float(image_w), x2)))
-    y1, y2 = sorted((max(0.0, y1), min(float(image_h), y2)))
-    bw = max(2.0, x2 - x1)
-    bh = max(2.0, y2 - y1)
-    cx = (x1 + x2) / 2.0
-    cy = (y1 + y2) / 2.0
-    side = max(bw, bh) * (1.0 + margin)
-    if min_side_frac > 0:
-        side = max(side, min_side_frac * min(image_w, image_h))
-    side = min(side, float(max(image_w, image_h)))
-    left = int(round(cx - side / 2.0))
-    top = int(round(cy - side / 2.0))
-    right = int(round(cx + side / 2.0))
-    bottom = int(round(cy + side / 2.0))
-    if left < 0:
-        right -= left
-        left = 0
-    if top < 0:
-        bottom -= top
-        top = 0
-    if right > image_w:
-        left -= right - image_w
-        right = image_w
-    if bottom > image_h:
-        top -= bottom - image_h
-        bottom = image_h
-    left = max(0, left)
-    top = max(0, top)
-    right = min(image_w, right)
-    bottom = min(image_h, bottom)
-    if right - left < 16 or bottom - top < 16:
-        return 0, 0, image_w, image_h
-    return left, top, right, bottom
 
 
 def preprocess_for_dinov3(
@@ -663,3 +612,39 @@ class SpeciesClassifier:
     @property
     def policy_name(self) -> str:
         return self._policy.name
+
+
+def _windows_species_device(requested: str) -> str:
+    if requested not in {"auto", "cuda"}:
+        return "cpu"
+    try:
+        if not torch.cuda.is_available():
+            return "cpu"
+        if not torch.version.hip:
+            return "cuda"
+
+        properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+        architecture = getattr(properties, "gcnArchName", "").split(":", 1)[0]
+        compiled = {value.split(":", 1)[0] for value in torch.cuda.get_arch_list()}
+        if architecture and architecture in compiled:
+            return "cuda"
+        logger.warning("ROCm device unsupported by bundled torch; using CPU", arch=architecture)
+    except (AssertionError, OSError, RuntimeError) as error:
+        logger.warning("Windows species GPU probe failed; using CPU", error=str(error))
+    return "cpu"
+
+
+def load_species_classifier(
+    *, deploy_dir: Path, device: str, top_k: int, min_confidence: float
+) -> SpeciesClassifier:
+    options = {"deploy_dir": deploy_dir, "top_k": top_k, "min_confidence": min_confidence}
+    if sys.platform != "win32":
+        return SpeciesClassifier(device=device, **options)
+
+    device = _windows_species_device(device)
+    if device == "cuda":
+        try:
+            return SpeciesClassifier(device=device, **options)
+        except (OSError, RuntimeError) as error:
+            logger.warning("Windows species GPU initialization failed; using CPU", error=str(error))
+    return SpeciesClassifier(device="cpu", **options)

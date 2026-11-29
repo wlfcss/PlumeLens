@@ -93,7 +93,7 @@ def create_app() -> FastAPI:
 
     application = FastAPI(
         title="PlumeLens Engine",
-        version="0.7.9",
+        version="0.7.10",
         lifespan=lifespan,
     )
     application.state.selection_projections = SelectionProjectionCache()

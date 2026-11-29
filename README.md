@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/wlfcss/PlumeLens/actions/workflows/ci.yml"><img alt="CI 质量检查" src="https://github.com/wlfcss/PlumeLens/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/wlfcss/PlumeLens/actions/workflows/mac-build.yml"><img alt="macOS 构建状态" src="https://github.com/wlfcss/PlumeLens/actions/workflows/mac-build.yml/badge.svg"></a>
-  <img alt="版本 0.7.9" src="https://img.shields.io/badge/version-0.7.9-white">
+  <img alt="版本 0.7.10" src="https://img.shields.io/badge/version-0.7.10-white">
   <img alt="macOS 14+ arm64" src="https://img.shields.io/badge/platform-macOS%2014%2B%20arm64-111111">
   <a href="https://github.com/wlfcss/PlumeLens/actions/workflows/windows-build.yml"><img alt="Windows 构建状态" src="https://github.com/wlfcss/PlumeLens/actions/workflows/windows-build.yml/badge.svg"></a>
   <img alt="Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-111111">
@@ -27,10 +27,10 @@
 
 | 平台                       | 获取方式                                                                 | 安装说明                                        |
 | -------------------------- | ------------------------------------------------------------------------ | ----------------------------------------------- |
-| macOS 14+ · Apple 芯片     | [0.7.9 Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.9)（`PlumeLens-0.7.9-arm64.dmg` + `.sha256`） | 打开镜像，将 `PlumeLens.app` 拖入「应用程序」。 |
-| Windows x64                | [0.7.9 Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.9)（`PlumeLens-0.7.9-Windows-x64.zip` + `.sha256`） | 完整解压到独立文件夹，双击 `PlumeLens.exe`。    |
+| macOS 14+ · Apple 芯片     | [0.7.10 Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.10)（`PlumeLens-0.7.10-arm64.dmg` + `.sha256`） | 打开镜像，将 `PlumeLens.app` 拖入「应用程序」。 |
+| Windows x64                | [0.7.10 Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.10)（`PlumeLens-0.7.10-Windows-x64.zip` + `.sha256`） | 完整解压到独立文件夹，双击 `PlumeLens.exe`。    |
 
-macOS 可在下载目录执行 `shasum -a 256 -c PlumeLens-0.7.9-arm64.dmg.sha256`。Windows 的校验命令和 AMD 加速设置见 [Windows 指南](WINDOWS.md)。
+macOS 可在下载目录执行 `shasum -a 256 -c PlumeLens-0.7.10-arm64.dmg.sha256`。Windows 的校验命令和 AMD 加速设置见 [Windows 指南](WINDOWS.md)。
 
 > **系统与升级兼容说明**：`0.7.9` 起 macOS 最低系统要求为 **macOS 14.0（Sonoma）+**（macOS 13 用户请继续使用 [0.7.8](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.8)）。从 `0.7.x` 原地升级会完整保留已有 SQLite 图库、历史分析结果、人工评级、人工物种修正与加密配置；升级后对老文件夹执行「开始分析」默认跳过已有有效分析结果的照片，仅分析新增或变更原片，且旧版 CoreML 编译缓存会在新引擎就绪后自动清理。
 
@@ -56,17 +56,17 @@ macOS 可在下载目录执行 `shasum -a 256 -c PlumeLens-0.7.9-arm64.dmg.sha25
 
 截图来自使用随附授权图片构建的演示图库，鸟种与评级已人工确认。图片作者及许可见[第三方图片归因](resources/species-artwork/THIRD_PARTY_ATTRIBUTIONS.md)。
 
-## 0.7.9 更新
+## 0.7.10 更新
 
-- 升级桌面运行时至 Electron 45.4.1（macOS 最低基线 14.0+）及全量 Python/JS 依赖（Pillow 13、LibRaw 0.22.2、ONNX Runtime 1.32、PyTorch 2.14.1、Transformers 5.24、ECharts 6.1 等，OSV 零已知漏洞）。
-- 新增隐私优先的客户端日志与诊断模块（首次启动知情同意、四分栏设置「日志与诊断」、单向 HMAC 设备标识、硬件画像、任务耗时与一键导出脱敏 ZIP 诊断包）。
-- Apple Silicon 推理管线切换至 CoreML `MLProgram` + 版本隔离持久化缓存，结合 48 层 LoRA 权重融合、多鸟批推理、RAW 纯 NumPy 原地转正（峰值内存降 50%+）、SQLite Schema v14 与 4 连接只读池，常规鸟图吞吐提升 65%–75%，二次冷启缩短 66%。
-- 新增深度复核 A/B 并排对照、Lightroom 导出预设与大库分页/紧凑摘要流，叠加 `manualChunks` 拆包使首屏主入口体积降至 756 kB；完成全栈安全/并发/架构审计五波次加固与 CI/测试体系重构，升级原地保留历史记录并默认跳过已分析照片。
+- 选片新增「每组留」和成就清单鸟种快捷筛选。筛选与导出使用相同的组内排序。
+- 多鸟照片按最终档位选择主鸟。复核显示头眼局部清晰度与分析阶段诊断。
+- Windows 按启动阶段判断超时。GPU 初始化失败时可回退 CPU，模型加载阶段崩溃后可用全 CPU 模式重试。
 
-[0.7.9 发布说明](docs/releases/0.7.9.md) · [完整更新日志](CHANGELOG.md) · [GitHub Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.9)
+[0.7.10 发布说明](docs/releases/0.7.10.md) · [完整更新日志](CHANGELOG.md) · [GitHub Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.10)
 
 | 历史版本 | 主要更新                                              |
 | -------- | ----------------------------------------------------- |
+| 0.7.9    | Electron 45、日志与诊断、A/B 复核、Lightroom 导出预设 |
 | 0.7.8    | Windows x64 便携包、AMD 原生加速、RAW 预览与资源自适应 |
 | 0.7.7    | 鸟种多选与筛选导出、人工复核及任务恢复                |
 | 0.7.6    | 后台导出、格式选择、工作集文件夹移除                  |

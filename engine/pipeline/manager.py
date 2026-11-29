@@ -3,22 +3,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
+import sys
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
 from engine.core.config import Settings
 from engine.core.manifest import verify_manifest
+from engine.core.startup import report_startup
 from engine.pipeline.detector import BirdDetector
 from engine.pipeline.grader import apply_pose_adjustment, grade
 from engine.pipeline.models import (
@@ -34,7 +38,16 @@ from engine.pipeline.pose import (
     FlightClassifier,
     PoseDetector,
 )
-from engine.pipeline.preprocess import crop_bbox, expand_for_iqa, load_image_u8
+from engine.pipeline.preprocess import (
+    BBOX_MARGIN,
+    DEFAULT_IMAGE_SIZE,
+    IMAGENET_MEAN,
+    IMAGENET_STD,
+    crop_bbox,
+    expand_bbox_to_square,
+    expand_for_iqa,
+    load_image_u8,
+)
 from engine.pipeline.quality import (
     IQA_NONFINITE_FALLBACK_SCORE,
     QualityAssessor,
@@ -45,14 +58,9 @@ from engine.pipeline.runtime import (
     prune_stale_coreml_caches,
     resolve_providers,
 )
-from engine.pipeline.species import (
-    BBOX_MARGIN,
-    DEFAULT_IMAGE_SIZE,
-    IMAGENET_MEAN,
-    IMAGENET_STD,
-    SpeciesClassifier,
-    expand_bbox_to_square,
-)
+
+if TYPE_CHECKING:
+    from engine.pipeline.species import SpeciesClassifier
 
 logger = structlog.stdlib.get_logger()
 
@@ -155,6 +163,7 @@ class PipelineManager:
     async def initialize(self) -> None:
         """Load ONNX models and torch species assets during FastAPI startup."""
 
+        report_startup("model_verification")
         models_dir = self._settings.models_dir
         try:
             import cv2
@@ -182,6 +191,7 @@ class PipelineManager:
             digest = verified.get(path.relative_to(models_dir).as_posix())
             return digest if digest is not None else _file_checksum(path)
 
+        report_startup("onnx_models")
         import onnxruntime as ort
 
         coreml_cache_root = self._settings.data_dir / "cache" / "coreml"
@@ -403,6 +413,7 @@ class PipelineManager:
         # ---- DINOv3 species classifier v4 (torch + transformers + LoRA/reject) ----
         # 旧 v3 8-head ensemble 已替换为 seed42 LoRA adapter + calibrated reject head。
         # 纯 ONNX species 路线仍不使用（RoPE fp16 NaN + CoreML EP ViT 覆盖差）。
+        report_startup("species")
         species_dir = models_dir / "species"
         species_backbone_safetensors = species_dir / "backbone" / "model.safetensors"
         species_canonical = species_dir / "canonical_extended.parquet"
@@ -414,9 +425,16 @@ class PipelineManager:
             and species_adapter.exists()
             and species_policy.exists()
         ):
-            await logger.ainfo("Loading DINOv3 species v4", deploy_dir=str(species_dir))
+            await logger.ainfo(
+                "Loading DINOv3 species v4",
+                deploy_dir=str(species_dir),
+                requested_device=self._settings.species_provider,
+            )
             try:
-                self._species = SpeciesClassifier(
+                from engine.pipeline.species import load_species_classifier
+
+                self._species = await asyncio.to_thread(
+                    load_species_classifier,
                     deploy_dir=species_dir,
                     device=self._settings.species_provider,  # "auto"/"cpu"/"mps"/"cuda"
                     top_k=self._settings.species_top_k,
@@ -578,10 +596,11 @@ class PipelineManager:
                 # Frozen bundles may omit dist-info while retaining module
                 # versions. Keep their actual runtime identity as well.
                 module_name = "PIL" if package == "pillow" else package
-                try:
-                    runtime[package] = str(import_module(module_name).__version__)
-                except (ImportError, AttributeError):
-                    runtime[package] = "not-installed"
+                module = sys.modules.get(module_name)
+                if package not in {"torch", "transformers"} and module is None:
+                    with suppress(ImportError):
+                        module = import_module(module_name)
+                runtime[package] = str(getattr(module, "__version__", "not-installed"))
         self._version_descriptor = {
             "schema": 2,
             "assets": dict(sorted(checksums.items())),
@@ -913,6 +932,8 @@ class PipelineManager:
                         )
                     )
             if gated_crops:
+                from engine.pipeline.species import SpeciesClassifier
+
                 _t = time.perf_counter()
                 use_batch = len(gated_crops) > 1 and isinstance(
                     species_classifier, SpeciesClassifier

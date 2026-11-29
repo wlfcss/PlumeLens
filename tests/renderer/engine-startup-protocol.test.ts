@@ -31,4 +31,25 @@ describe('engine startup byte stream', () => {
     protocol.feed('stderr', Buffer.from('0.1:34567 (Press CTRL+C to quit)\n'))
     expect(urls).toEqual(['http://127.0.0.1:34567'])
   })
+
+  it('accepts only forward progress and waits for an explicit ready on the current protocol', () => {
+    const stages: string[] = []
+    const urls: string[] = []
+    const protocol = new EngineStartupProtocol(
+      (url) => urls.push(url),
+      (stage) => stages.push(stage),
+    )
+    protocol.feed('stdout', Buffer.from('PLUMELENS_STARTUP server_import\r\nPLUMELENS_STAR'))
+    protocol.feed('stdout', Buffer.from('TUP database\nPLUMELENS_STARTUP database\n'))
+    protocol.feed(
+      'stdout',
+      Buffer.from('PLUMELENS_STARTUP server_import\nPLUMELENS_STARTUP other\n'),
+    )
+    protocol.feed('stderr', Buffer.from('PLUMELENS_STARTUP http_bind\n'))
+    protocol.feed('stderr', Buffer.from('INFO: Uvicorn running on http://127.0.0.1:34567\n'))
+    expect(stages).toEqual(['server_import', 'database'])
+    expect(urls).toEqual([])
+    protocol.feed('stdout', Buffer.from('PLUMELENS_PORT 45678\nPLUMELENS_READY\n'))
+    expect(urls).toEqual(['http://127.0.0.1:45678'])
+  })
 })
