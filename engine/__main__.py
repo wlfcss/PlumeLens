@@ -85,6 +85,9 @@ def main() -> None:
         server.should_exit = True
 
     if os.environ.get("PLUMELENS_PARENT_PID") and sys.stdin is not None:
+        # Import the app and configure logging before blocking on the stdin pipe.
+        # Windows stream inspection during import can wait on the CRT's stdin lock.
+        server.config.load()
         threading.Thread(target=watch_stdin, name="electron-lifeline", daemon=True).start()
     server.run()
 

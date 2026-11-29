@@ -180,7 +180,7 @@ function engineDiagnostics(dataDir?: string): string {
   try {
     const files = readdirSync(logsDir).filter(
       (name) =>
-        name.startsWith('engine.stderr') || name === 'engine.jsonl' || name === 'electron.log',
+        name.startsWith('engine.stderr') || name === 'engine.jsonl' || name === 'client.jsonl',
     )
     if (files.length === 0) return `(logs dir ${logsDir} is empty)`
     return files
@@ -202,13 +202,17 @@ function engineDiagnostics(dataDir?: string): string {
 export async function waitForEngineReady(page: Page, dataDir?: string): Promise<string> {
   const deadline = Date.now() + ENGINE_READY_TIMEOUT_MS
   while (Date.now() < deadline) {
-    const url = await page.evaluate(async () => {
+    const { url, fatal } = await page.evaluate(async () => {
       const w = window as unknown as {
         plumelens?: { getBackendUrl: () => Promise<string | null> }
       }
-      return (await w.plumelens?.getBackendUrl()) ?? null
+      return {
+        url: (await w.plumelens?.getBackendUrl()) ?? null,
+        fatal: document.querySelector('.engine-banner--fatal')?.textContent?.trim(),
+      }
     })
     if (url) return url
+    if (fatal) throw new Error(`Engine startup failed: ${fatal}\n${engineDiagnostics(dataDir)}`)
     await new Promise((r) => setTimeout(r, ENGINE_READY_POLL_MS))
   }
   throw new Error(

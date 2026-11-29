@@ -211,8 +211,8 @@ jobs:
       - name: Run packaged smoke with default provider selection
         env:
           PLUMELENS_SMOKE_PHOTO_LIMIT: '1'
-        run: npx playwright test --config tests/e2e-electron/playwright.config.ts packaged-smoke.spec.ts
-          if ($LASTEXITCODE -ne 0) { throw 'Fixture generation failed' }
+        run: |
+          npx playwright test --config tests/e2e-electron/playwright.config.ts packaged-smoke.spec.ts
 
       - name: Run packaged smoke specs on CPU
         if: ${{ !cancelled() && steps.prepare_smoke.outcome == 'success' }}

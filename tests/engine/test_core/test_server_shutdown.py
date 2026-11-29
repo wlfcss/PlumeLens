@@ -13,19 +13,23 @@ from pytest import MonkeyPatch
 
 def test_entrypoint_bounds_connection_shutdown(monkeypatch: MonkeyPatch) -> None:
     config = Mock()
-    run = Mock()
+    lifecycle = Mock()
+    config.return_value.load = lifecycle.load
+    thread = Mock()
+    thread.return_value.start = lifecycle.start_lifeline
 
     class FakeServer:
         def __init__(self, config_value):
             self.config = config_value
 
         def run(self):
-            run(self.config)
+            lifecycle.run(self.config)
 
     monkeypatch.setenv("PLUMELENS_HOST", "127.0.0.1")
     monkeypatch.setenv("PLUMELENS_PORT", "54321")
     monkeypatch.setenv("PLUMELENS_LOG_LEVEL", "info")
-    monkeypatch.delenv("PLUMELENS_PARENT_PID", raising=False)
+    monkeypatch.setenv("PLUMELENS_PARENT_PID", "1234")
+    monkeypatch.setattr("engine.__main__.threading.Thread", thread)
     monkeypatch.setattr("uvicorn.Config", config)
     monkeypatch.setattr("uvicorn.Server", FakeServer)
 
@@ -40,7 +44,11 @@ def test_entrypoint_bounds_connection_shutdown(monkeypatch: MonkeyPatch) -> None
         workers=1,
         timeout_graceful_shutdown=3,
     )
-    run.assert_called_once_with(config.return_value)
+    assert lifecycle.method_calls == [
+        ("load", (), {}),
+        ("start_lifeline", (), {}),
+        ("run", (config.return_value,), {}),
+    ]
 
 
 @pytest.mark.parametrize("bound", [True, False])
