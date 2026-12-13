@@ -4,6 +4,9 @@ release/
 node_modules/
 engine/
 .tools/
+.claude/
+# Workbench maintains the spec text and pytest anchors together.
+.wb/specs/
 .venv*/
 build/plumelens-engine/
 *.lock

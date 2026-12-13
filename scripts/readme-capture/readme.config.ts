@@ -1,6 +1,6 @@
 /** Opt-in real-app README capture; deliberately excluded from the normal .spec matrix. */
 import { defineConfig } from '@playwright/test'
-import base from './playwright.config.js'
+import base from '../../tests/e2e-electron/playwright.config.js'
 
 export default defineConfig({
   ...base,

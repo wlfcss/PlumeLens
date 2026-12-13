@@ -5,7 +5,8 @@ the runtime load path:
 
     uv run python scripts/build_model_manifest.py
 
-Commit the regenerated manifest in the SAME commit as the changed model files.
+Commit the regenerated manifest together with changes to tracked model files.
+Distribute the two IQA weights, species backbone and adapter via the model bundle.
 Engine startup refuses to load if any asset's SHA-256 doesn't match the manifest
 (see engine/core/manifest.py) — this is the last line of defense against
 supply-chain tampering, especially for species/v4/seed42_adapter.pt which is
@@ -26,15 +27,12 @@ MODELS_DIR = ROOT / "engine" / "models"
 MANIFEST = MODELS_DIR / "manifest.json"
 
 # 启动期校验白名单 — 修改这里需要同步更新 engine/pipeline/manager.py 加载逻辑。
-# 排除规则:
-# - species/heads/seed*.pt 是旧 v3 8-head ensemble,v4 LoRA/reject 路线不再加载,
-#   暂不入 manifest(待删除时一并清理)。
-# - species_wiki.parquet 仅 build-time 转 renderer/src/lib/species-wiki.json,
-#   runtime 不被 Python 加载,不入 manifest。
+# 旧模型的 ensemble 权重与构建期百科缓存 species_wiki.parquet 均不参与运行时推理。
+# 前端的名录和百科正文由 scripts/build_species_wiki_json.py 分别生成。
 TRACKED_ASSETS = [
     # detector
     "yolo26l-bird-det.onnx",
-    # pose v2.1 (11 关键点 + fly/nofly 分类器)
+    # bird_visibility v2.0 (11 关键点) + 独立飞版分类器 v1
     "bird_visibility11.onnx",
     "bird_visibility11_config.json",
     "bird_flight_classifier.onnx",

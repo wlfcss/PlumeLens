@@ -8,7 +8,7 @@
  *     弹窗或羽迹详情面板时通过 dynamic import 按需拆包加载。
  *
  * 收录范围：species v4 canonical_extended 全部 1591 种。
- *   - `is_trained = true`：DINOv4 分类模型可自动识别
+ *   - `is_trained = true`：DINOv3 species v4 分类模型可自动识别
  *   - `is_trained = false`：legacy taxonomy 下训练样本不足，**仅支持用户手动标注**
  */
 import { useEffect, useState } from 'react'

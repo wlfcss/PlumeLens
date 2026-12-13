@@ -1,16 +1,10 @@
 # pyright: basic
 """Analysis result cache (backed by analysis_results table).
 
-缓存键：`(file_hash, pipeline_version)`
-
-两个关键语义：
-1. **同一 photo + 同一 pipeline_version 结果唯一**（UNIQUE 约束保证）
-   → 用户手动重新分析时走 INSERT OR REPLACE
-2. **每张照片只有一条 is_active**（uq_analysis_active 部分唯一索引保证）
-   → 新版本结果落地时需先把该 photo 的其他行置为 inactive
-
-所有查询都以 photo_id 为主键（photos.file_hash 是 photo 的副属性，
-由 scanner backfill_hashes 填入；缓存命中需要通过 photo_id 索引）。
+按 photo_id 和指定 pipeline_version 或 active 状态读取，核对当前输入修订、
+文件哈希与已记录的源指纹。若有阶段失败且可重试，由 analyzer 决定是否重跑整张照片。
+写入时按 (photo_id, pipeline_version) 更新或插入，输入变化时先归档旧结果。
+部分唯一索引保证每张照片至多一条 active，同一照片的其他版本仍然保留。
 """
 
 from __future__ import annotations

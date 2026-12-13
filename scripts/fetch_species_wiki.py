@@ -1,12 +1,12 @@
 """Crawl Wikipedia for bird species intros and save to engine/models/species_wiki.parquet.
 
-- Uses MediaWiki action API with batched titles (up to 50 per request).
+- Uses the MediaWiki action API with batches of BATCH_SIZE titles.
 - 优先查询中文维基（按拉丁学名，再按中文名回退），再查英文维基（拉丁学名）。
 - 追加式爬取：已有结果的 canonical_sci 自动跳过。
 - 每批后立即落盘，崩溃可恢复。
 
 Output schema (pyarrow Table → parquet):
-    canonical_sci str         — 拉丁学名（主键，与 species_taxonomy.parquet 对齐）
+    canonical_sci str         — 拉丁学名（主键，与 species/canonical_extended.parquet 对齐）
     zh_title      str | null  — 匹配到的 zh.wiki 文章标题
     zh_extract    str | null  — 首段正文（plain text，去 wikitext）
     zh_url        str | null  — zh.wiki 文章 URL

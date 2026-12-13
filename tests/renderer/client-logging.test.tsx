@@ -26,11 +26,7 @@ import {
   getLogsStorageStats,
 } from '../../electron/log-diagnostics'
 import { buildZipArchive, buildZipArchiveAsync } from '../../electron/zip-writer'
-import {
-  __resetRendererLoggerForTests,
-  createLogger,
-  flushRendererLogs,
-} from '@/lib/logger'
+import { __resetRendererLoggerForTests, createLogger, flushRendererLogs } from '@/lib/logger'
 import { LoggingConsentModal } from '@/components/logging-consent-modal'
 
 const tempDirs: string[] = []
@@ -54,7 +50,8 @@ function readZipEntries(buf: Buffer): Map<string, string> {
     const name = buf.subarray(nameStart, nameStart + nameLen).toString('utf-8')
     const dataStart = nameStart + nameLen + extraLen
     const rawData = buf.subarray(dataStart, dataStart + compressedSize)
-    const content = method === 8 ? inflateRawSync(rawData).toString('utf-8') : rawData.toString('utf-8')
+    const content =
+      method === 8 ? inflateRawSync(rawData).toString('utf-8') : rawData.toString('utf-8')
     result.set(name, content)
     offset = dataStart + compressedSize
   }
@@ -238,7 +235,7 @@ describe('ClientLogger lifecycle, consent, rotation, and crash dumps', () => {
     expect(existsSync(join(logsDir, '.active-session.json'))).toBe(false)
   })
 
-  it('writes redacted crash dumps to crash/client-*.txt', () => {
+  it('writes redacted crash dumps to crash/client-*.txt', async () => {
     const logsDir = join(makeTempDir(), 'logs')
     const logger = new ClientLogger({
       logsDir,
@@ -251,12 +248,17 @@ describe('ClientLogger lifecycle, consent, rotation, and crash dumps', () => {
       'uncaught_exception',
       'Boom with token SECRET_BEARER_TOKEN_XYZ on /Users/bob/IMG_0001.CR3',
     )
-    expect(crashPath).not.toBeNull()
-    const dumpText = readFileSync(crashPath!, 'utf-8')
-    expect(dumpText).not.toContain('SECRET_BEARER_TOKEN_XYZ')
-    expect(dumpText).not.toContain('IMG_0001')
-    expect(dumpText).not.toContain('/Users/bob')
-    expect(dumpText).toContain('[REDACTED]')
+    try {
+      expect(crashPath).not.toBeNull()
+      const dumpText = readFileSync(crashPath!, 'utf-8')
+      expect(dumpText).not.toContain('SECRET_BEARER_TOKEN_XYZ')
+      expect(dumpText).not.toContain('IMG_0001')
+      expect(dumpText).not.toContain('/Users/bob')
+      expect(dumpText).toContain('[REDACTED]')
+    } finally {
+      // The dump is synchronous, but the crash event can still be writing client.jsonl.
+      await logger.drain()
+    }
   })
 
   it('awaits in-flight async flush cleanly via drain()', async () => {
@@ -433,7 +435,9 @@ describe('LoggingConsentModal', () => {
       this.removeAttribute('open')
     }
 
-    const setLoggingConsent = vi.fn().mockResolvedValue({ enabled: true, needsConsentPrompt: false })
+    const setLoggingConsent = vi
+      .fn()
+      .mockResolvedValue({ enabled: true, needsConsentPrompt: false })
     const getLoggingStatus = vi.fn().mockResolvedValue({
       consent: 'unset',
       consentVersion: 0,

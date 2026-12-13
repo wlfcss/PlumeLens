@@ -132,7 +132,7 @@ class PipelineResult(BaseModel):
 
     photo_id: str
     detections: list[BirdAnalysis]
-    best: BirdAnalysis | None  # 最高综合分的鸟
+    best: BirdAnalysis | None  # 姿态调整后的档位优先，同档比综合分，完全相同取首只
     bird_count: int
     pipeline_version: str
     duration_ms: float

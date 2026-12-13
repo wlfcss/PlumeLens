@@ -9,8 +9,8 @@
 | YOLOv26l-bird-det v1.1 | `yolo26l-bird-det.onnx` | 99.9 MB | 鸟类目标检测 |
 | bird_visibility v2.0 | `bird_visibility11.onnx` | 102.9 MB | 11 关键点(头 5 + 身 6) + 5 visibility + view/facing |
 | bird flight classifier v1 | `bird_flight_classifier.onnx` | 41.4 MB | 飞版 / 非飞版二分类，输出 P(fly) |
-| CLIPIQA+ | `clipiqa_plus.onnx` | 307.0 MB | 语义画质评估（含 CLIP ViT backbone） |
-| HyperIQA | `hyperiqa.onnx` | 109.4 MB | 技术画质评估（含 ResNet50 backbone + HyperNet forward_patch） |
+| CLIPIQA+ | `clipiqa_plus.onnx` | 307.0 MB | 语义画质评估，含 CLIP ViT backbone（**不入 git**） |
+| HyperIQA | `hyperiqa.onnx` | 109.4 MB | 技术画质评估，含 ResNet50 backbone 和 HyperNet forward_patch（**不入 git**） |
 | DINOv3 species v4 backbone | `species/backbone/model.safetensors` | 606.3 MB | torch/transformers 鸟种特征提取（**不入 git**） |
 | DINOv3 species v4 adapter | `species/v4/seed42_adapter.pt` | 33.1 MB | LoRA + species head + reject head → 1591 类三态识别（**不入 git**） |
 
@@ -20,10 +20,10 @@
 |------|------|------|
 | `bird_visibility11_config.json` | 2 KB | v2 校准阈值(eye/head/body/tail/wings 五项 best_*) |
 | `bird_flight_classifier_config.json` | 5 KB | 飞版分类器阈值曲线，产品默认 `P(fly) ≥ 0.35` |
-| `manifest.json` | 约 8 KB | 模型语义版本、资产 SHA-256、12 位 revision 与生成时间；启动校验和设置页模型版本展示共用 |
-| `species/canonical_extended.parquet` | 约 100 KB | 1591 类鸟类分类表（class_id + 中/拉丁/英文名 + IUCN + 保护等级） |
-| `species/v4_calibration_policy.json` | 12 KB | `balanced_v1` 三态阈值：recognized / uncertain / unrecognized |
-| `species_wiki.parquet` | 925 KB | 旧 1535 种 Wikipedia 首段介绍（v4 extra 物种暂用分类表 fallback） |
+| `manifest.json` | 约 4 KB | 模型语义版本、资产 SHA-256、12 位 revision 与生成时间，供启动校验和设置页展示 |
+| `species/canonical_extended.parquet` | 81 KB | 1591 类鸟类分类表（class_id + 中/拉丁/英文名 + IUCN + 保护等级） |
+| `species/v4_calibration_policy.json` | 约 10 KB | `balanced_v1` 三态阈值（recognized / uncertain / unrecognized） |
+| `species_wiki.parquet` | 约 1 MB | 构建期百科缓存，按当前分类表生成[前端名录与正文](../../resources/species/README.md) |
 | `*.MODEL_CARD.md` | — | 各模型交付文档 |
 
 `species_wiki.parquet` schema：`canonical_sci` (主键与 taxonomy 对齐) + `zh_title/zh_extract/zh_url` + `en_title/en_extract/en_url` + `image_url` + `updated_at`。由 [`scripts/fetch_species_wiki.py`](../../scripts/fetch_species_wiki.py) 通过 MediaWiki action API 批量爬取。
@@ -64,11 +64,14 @@ Windows 与 macOS 构建均从已审查的 `manifest.json` 恢复模型，只复
   ├─ bbox +10% padding → bird_visibility11 (640) → 11 关键点 + 5 visibility(head/eye/body/tail/wings) + view_angle/facing
   ├─ 同一主体裁切 → bird_flight_classifier (224) → P(fly), posture=flying/perched
   ├─ bbox 2.5× 语义裁切 → CLIPIQA+
-  ├─ bbox +10% 技术裁切 → HyperIQA → 综合画质分 → 4 档分级
-  └─ grade 满足 species_min_grade 时：
+  ├─ bbox +10% 技术裁切 → HyperIQA → 综合画质分 → 4 档分级 → 姿态调整
+  ├─ 眼部或头部可见关键点 → 局部清晰度（仅供复核）
+  └─ 调整后档位达到 species_min_grade 时
      ↓ DINOv3 ViT-L/16 torch backbone (384px) + LoRA → 2048-d 特征
      ↓ species head + reject head → 1591 类 top-K + 三态识别
 ```
+
+多鸟照片按姿态调整后的档位、综合分依次选主鸟，完全相同时保留先检测到的鸟。选片和羽迹复用已保存的 `best`。检测、姿态、画质、物种四个阶段的诊断写入 `stage_outcomes`。实现见 [PipelineManager](../pipeline/manager.py) 和 [PipelineResult](../pipeline/models.py)。
 
 ## 各模型详情
 
@@ -146,7 +149,7 @@ bbox crop → square expand(+15%, no forced min side) → Resize(short edge=384)
 **重要**：v4 输出是业务三态，不只是 top-1 概率：
 
 - `recognized`：可作为自动物种结论。
-- `uncertain`：只作为复核候选，API 标记为 `model_unconfirmed`，不进入羽迹有效物种。
+- `uncertain`：作为待审候选，不参与组内投票。经人工确认或可信单鸟场景共识修正后，才满足羽迹的来源要求。
 - `unrecognized`：拒识，不返回物种候选。
 
 **为什么 species v4 不走 ONNX**：
@@ -155,13 +158,9 @@ bbox crop → square expand(+15%, no forced min side) → Resize(short edge=384)
 - CoreML EP 对 ViT 覆盖度差，且旧双尺度 ONNX 路线在 Mac 上慢
 - 当前正式路线：torch + transformers；加载权重前先执行 `manifest.json` 完整性校验，初始化时将 48 层 LoRA 权重融合至主干矩阵并支持多鸟批量推理（`classify_batch`）；MPS 与 NVIDIA CUDA 使用 bf16，Windows ROCm 与 CPU 使用 fp32（Windows ROCm 使用 eager attention）。
 
-**为什么 species v4 大文件不入 git**：
+**大文件分发**
 
-`species/backbone/model.safetensors`（578 MB）与 `species/v4/seed42_adapter.pt`（31.6 MB）超过 GitHub 常规体积预期。我们选择不用 LFS，分发时由 `electron-builder` 通过 `extraResources` 打包：
-
-- 开发机本地放在 `engine/models/species/`
-- 打包后放在 `Resources/models/species/`
-- `.gitignore` 排除 backbone safetensors 与 adapter ckpt
+模型包统一提供两份 IQA 权重、DINOv3 backbone 与 adapter。开发机将 IQA 权重放在 `engine/models/`，将物种权重放在其 `species/` 子目录。打包时 [electron-builder](../../electron-builder.yml) 的 `extraResources` 将它们按相同相对路径放入应用资源目录的 `models/`。
 
 ### CLIPIQA+ / HyperIQA
 

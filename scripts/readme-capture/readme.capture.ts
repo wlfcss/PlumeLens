@@ -1,7 +1,7 @@
 /**
  * Rebuild anonymous demo inputs first:
- * UV_NO_SYNC=1 uv run python tests/e2e-electron/fixtures/prepare_readme_demo.py
- * npx playwright test --config=tests/e2e-electron/readme.config.ts
+ * uv run --no-sync python scripts/readme-capture/prepare_readme_demo.py
+ * npx playwright test --config=scripts/readme-capture/readme.config.ts
  *
  * Screenshots are unmodified app rendering. Bird photos come from the bundled,
  * attributed Commons artwork; model output is real and species/grades are

@@ -25,10 +25,10 @@
 
 发行版均随附本地分析所需的完整模型。请前往 [GitHub Releases](https://github.com/wlfcss/PlumeLens/releases) 按平台下载对应安装包与 `.sha256` 校验文件并置于同一目录：
 
-| 平台                       | 获取方式                                                                 | 安装说明                                        |
-| -------------------------- | ------------------------------------------------------------------------ | ----------------------------------------------- |
-| macOS 14+ · Apple 芯片     | [0.7.10 Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.10)（`PlumeLens-0.7.10-arm64.dmg` + `.sha256`） | 打开镜像，将 `PlumeLens.app` 拖入「应用程序」。 |
-| Windows x64                | [0.7.10 Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.10)（`PlumeLens-0.7.10-Windows-x64.zip` + `.sha256`） | 完整解压到独立文件夹，双击 `PlumeLens.exe`。    |
+| 平台                   | 获取方式                                                                                                                     | 安装说明                                        |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| macOS 14+ · Apple 芯片 | [0.7.10 Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.10)（`PlumeLens-0.7.10-arm64.dmg` + `.sha256`）       | 打开镜像，将 `PlumeLens.app` 拖入「应用程序」。 |
+| Windows x64            | [0.7.10 Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.10)（`PlumeLens-0.7.10-Windows-x64.zip` + `.sha256`） | 完整解压到独立文件夹，双击 `PlumeLens.exe`。    |
 
 macOS 可在下载目录执行 `shasum -a 256 -c PlumeLens-0.7.10-arm64.dmg.sha256`。Windows 的校验命令和 AMD 加速设置见 [Windows 指南](WINDOWS.md)。
 
@@ -64,14 +64,14 @@ macOS 可在下载目录执行 `shasum -a 256 -c PlumeLens-0.7.10-arm64.dmg.sha2
 
 [0.7.10 发布说明](docs/releases/0.7.10.md) · [完整更新日志](CHANGELOG.md) · [GitHub Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.10)
 
-| 历史版本 | 主要更新                                              |
-| -------- | ----------------------------------------------------- |
-| 0.7.9    | Electron 45、日志与诊断、A/B 复核、Lightroom 导出预设 |
+| 历史版本 | 主要更新                                               |
+| -------- | ------------------------------------------------------ |
+| 0.7.9    | Electron 45、日志与诊断、A/B 复核、Lightroom 导出预设  |
 | 0.7.8    | Windows x64 便携包、AMD 原生加速、RAW 预览与资源自适应 |
-| 0.7.7    | 鸟种多选与筛选导出、人工复核及任务恢复                |
-| 0.7.6    | 后台导出、格式选择、工作集文件夹移除                  |
-| 0.7.5    | 前端结构整理、离线鸟种封面、安全与测试完善            |
-| 0.7.0    | DINOv3 species v4、姿态与飞版分析、复核及羽迹功能更新 |
+| 0.7.7    | 鸟种多选与筛选导出、人工复核及任务恢复                 |
+| 0.7.6    | 后台导出、格式选择、工作集文件夹移除                   |
+| 0.7.5    | 前端结构整理、离线鸟种封面、安全与测试完善             |
+| 0.7.0    | DINOv3 species v4、姿态与飞版分析、复核及羽迹功能更新  |
 
 ## 分析与分级
 
@@ -114,13 +114,12 @@ macOS 可在下载目录执行 `shasum -a 256 -c PlumeLens-0.7.10-arm64.dmg.sha2
 git clone https://github.com/wlfcss/PlumeLens.git
 cd PlumeLens
 npm ci
-uv sync --extra dev
-npm start
+uv sync --locked --extra dev
 ```
 
-完整分析需要模型资产；未入 Git 的大文件须单独恢复，详见[模型说明](engine/models/README.md)。
+启动桌面端前，按[模型说明](engine/models/README.md)恢复未入 Git 的权重，然后执行 `npm start`。单独启动后端用 `uv run python -m engine`。命令均在仓库根目录执行。
 
-首次运行 Web E2E 前，执行 `npx playwright install chromium` 安装测试浏览器。
+首次运行 Web E2E 前，执行 `npx playwright install chromium` 安装测试浏览器。修改推理与重试逻辑时，可按 [Workbench 规格索引](.wb/README.md) 定位行为约定和对应回归测试。
 
 常用检查：
 
@@ -131,7 +130,7 @@ npm test
 npm run build
 npm run test:e2e
 uv run ruff check .
-uv run pyright --pythonpath .venv/bin/python
+uv run pyright
 uv run pytest -m "not integration"
 ```
 

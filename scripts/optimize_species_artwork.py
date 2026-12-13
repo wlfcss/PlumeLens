@@ -4,7 +4,7 @@ Run after scripts/download_species_artwork.py. The app reads artwork by stem, so
 `ardeola_bacchus.jpg` and `ardeola_bacchus.webp` resolve to the same species key.
 
 Usage:
-    uv run --project engine python scripts/optimize_species_artwork.py
+    uv run python scripts/optimize_species_artwork.py
 """
 
 from __future__ import annotations

@@ -1062,8 +1062,8 @@ class PipelineManager:
         - grade ≥ species_min_grade
 
         head/eye visibility 不再是 gate — head 不可见时仍跑识别。结果在
-        read-time 由 library.py 的 species_source 计算逻辑标记为
-        'model_unconfirmed'，需用户在详情页确认才进羽迹统计（HANDOVER §11.2）。
+        读取时由 library_projection.py 逐鸟计算 species_source。待审候选经人工确认
+        或可信单鸟场景共识修正后，才具备进入羽迹统计的来源条件。
         """
         del pose_info  # 显式标记 unused，对应 docstring 的"不参与判定"
         if self._species is None:

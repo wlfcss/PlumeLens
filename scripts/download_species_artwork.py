@@ -1,11 +1,11 @@
-"""Download packaged species artwork referenced by renderer/src/lib/species-wiki.json.
+"""Download packaged species artwork using image URLs in engine/models/species_wiki.parquet.
 
 The runtime app never fetches Wikimedia images. It serves files from
 resources/species-artwork via the plumelens://species-artwork protocol.
 
 Usage:
-    uv run --project engine python scripts/download_species_artwork.py
-    uv run --project engine python scripts/download_species_artwork.py --force
+    uv run python scripts/download_species_artwork.py
+    uv run python scripts/download_species_artwork.py --force
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
 """Create anonymous README inputs from already attributed, bundled bird photographs.
 
-Only the copies below /private/tmp are written. Originals and private photo
-directories are never opened. Repeated pictures are deliberate demo records for
+Writes only to PLUMELENS_README_DEMO_ROOT (default under /private/tmp).
+Private photo directories are never opened. Repeated pictures are deliberate demo records for
 showing a species facet with more than one photo, not a real burst sequence.
 """
 
