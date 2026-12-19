@@ -153,16 +153,18 @@ Python 核心回归 **503 通过、1 跳过**，构建资产恢复检查 **4 通
 
 仓库中的 `start-windows.cmd` 启动本地构建的 `release/win-unpacked`，`start-local.cmd` 启动开发版，`start-validation.cmd` 用于打开实机验证图库。
 
-源码重建：安装 Node 24/uv，运行 `npm ci`、`uv sync --frozen --extra dev`；AMD 环境运行 `powershell -ExecutionPolicy Bypass -File scripts/setup-windows-amd.ps1`。打包前将 `PLUMELENS_PYTHON` 指向已验证 AMD Python，然后运行 `npm run dist:win`。本机缓存的工具与开发环境不进入便携包。
+从源码构建时，安装 Node.js 24 和 uv，再运行 `npm ci`、`uv sync --frozen --extra dev`。构建 AMD 版请使用与 CI 一致的 **uv 0.13.15**。uv 0.14.0 会拒绝安装 ROCm 7.14.1 提供的 `amdclang++` 命令。若项目中已有 `.tools\uv\uv.exe`，请先核对它的版本，安装脚本会优先使用它。
+
+运行 `powershell -ExecutionPolicy Bypass -File scripts/setup-windows-amd.ps1` 准备 AMD 环境。打包前将 `PLUMELENS_PYTHON` 指向已验证的 AMD Python，再运行 `npm run dist:win`。本机缓存的工具与开发环境不进入便携包。
 
 ## Windows 自动构建
 
 工作流位于 [windows-build.yml](.github/workflows/windows-build.yml)，使用 Windows Server 2025 x64、Node.js 24 和 Python 3.12。
 
 - PR：执行 TypeScript、ESLint、前端测试、Ruff、Pyright 和不依赖完整模型的 Python 回归。
-- 主分支、版本标签或手动运行时，质量检查通过后安装锁定依赖与指定设备的 ROCm 构建包，按仓库清单恢复模型，冻结后端并生成便携包。
+- 主分支推送、版本标签或手动运行会触发 Windows 构建。工作流安装锁定依赖与指定设备的 ROCm 构建包，按仓库清单恢复模型，冻结后端并生成便携包。
 - 打包后逐项核对模型和运行库；ZIP 内每个文件与便携目录进行 SHA-256 对照，同时检查 CRC，并生成 `.zip.sha256`。通过后上传到该次 Actions 的 Artifacts，保留 7 天。
-- 两组端到端测试分别在新的 Windows 运行器上下载同一份 ZIP，核对 SHA-256 后解压。一组验证冷启动和历史恢复，另一组验证分析、缩略图、导出、退出和重启。版本标签 `v*` 需等两组均通过后，才将 ZIP 与校验文件上传到对应 Release。
+- 新的 Windows 运行器下载 ZIP，核对 SHA-256 后解压。先使用默认设置验证分析、缩略图、导出和退出，再强制使用 CPU 重跑并验证冷启动和历史恢复。推送版本标签 `v*` 后，质量检查和两个平台的构建与测试都通过，才会发布安装包与校验文件。
 
 默认设备目标为本机使用的 `gfx1100`。手动运行可选择 `gfx1101`、`gfx1102`、`gfx1200` 或 `gfx1201`；目标必须与 AMD 支持矩阵和实际显卡对应，选择选项不等于该设备已完成实机验证。
 

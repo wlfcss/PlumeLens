@@ -56,6 +56,8 @@ jobs:
       - name: Setup uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
+          # uv 0.14.0 rejects the amdclang++ entry point in rocm-sdk-core 7.14.1.
+          version: '0.13.15'
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: false
 
