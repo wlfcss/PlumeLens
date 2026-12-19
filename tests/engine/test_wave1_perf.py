@@ -49,10 +49,11 @@ async def test_database_v14_indexes_and_concurrent_read_pool(tmp_path: Path) -> 
     db = Database(tmp_path / "pool.db")
     await db.connect()
     try:
-        assert await db.get_schema_version() == SCHEMA_VERSION == 14
-        async with db.read_snapshot() as conn, conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='index'"
-        ) as cur:
+        assert await db.get_schema_version() == SCHEMA_VERSION == 15
+        async with (
+            db.read_snapshot() as conn,
+            conn.execute("SELECT name FROM sqlite_master WHERE type='index'") as cur,
+        ):
             indexes = {str(r[0]) for r in await cur.fetchall()}
         for expected_ix in (
             "ix_photos_library_scene",

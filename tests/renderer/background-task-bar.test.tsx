@@ -22,7 +22,7 @@ function makeFolder(status: FolderStatus, analyzedCount = 3, totalCount = 10): F
     analyzedCount,
     recursive: true,
     lastOpenedAt: '2026-11-22T09:00:00Z',
-    lastScannedAt: null,
+    lastScannedAt: '2026-11-22T09:00:00Z',
     lastAnalyzedAt: null,
   }
 }

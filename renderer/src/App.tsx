@@ -17,7 +17,12 @@ import { useTranslation } from 'react-i18next'
 
 import appIconUrl from '../../build/icon.png?url'
 import { EngineStatusBanner } from '@/components/engine-status-banner'
-import type { ReviewSaveFeedback } from '@/components/review/review-modal'
+import { birdBoxKey } from '@/components/review/bird-box'
+import type {
+  ReviewSaveFeedback,
+  ReviewSnapshot,
+  SpeciesSaveFailure,
+} from '@/components/review/review-modal'
 const ReviewModal = lazy(() =>
   import('@/components/review/review-modal').then((m) => ({ default: m.ReviewModal })),
 )
@@ -172,6 +177,8 @@ function matchesQuery(parts: Array<string | null | undefined>, query: string): b
 export function isPlainSpaceKey(event: KeyboardEvent): boolean {
   return (
     (event.key === ' ' || event.key === 'Spacebar' || event.code === 'Space') &&
+    !event.isComposing &&
+    event.keyCode !== 229 &&
     !event.metaKey &&
     !event.ctrlKey &&
     !event.altKey &&
@@ -210,12 +217,14 @@ export default function App() {
   const [folderContextMenu, setFolderContextMenu] = useState<FolderContextMenuState>(null)
   const [relinkingFolderId, setRelinkingFolderId] = useState<string | null>(null)
   const [importError, setImportError] = useState<string | null>(null)
+  const [importedFolderId, setImportedFolderId] = useState<string | null>(null)
   const [pendingRemoval, setPendingRemoval] = useState<FolderRecord | null>(null)
   const [removeError, setRemoveError] = useState<string | null>(null)
   const [operationError, setOperationError] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [reviewOrder, setReviewOrder] = useState<string[]>([])
   const [saveFeedback, setSaveFeedback] = useState<ReviewSaveFeedback | null>(null)
+  const [speciesFailures, setSpeciesFailures] = useState<SpeciesSaveFailure[]>([])
   const saveRequestSeqRef = useRef(0)
   const saveFeedbackTimerRef = useRef<number | null>(null)
 
@@ -304,6 +313,13 @@ export default function App() {
   // Workspace mutations stay at this orchestration boundary while scan, decision,
   // and export write paths finish consolidating behind backend API + TanStack Query.
   useEffect(() => {
+    // Wait for the returned library to enter the workspace before choosing it.
+    // Otherwise the stale folder list immediately restores the previous library.
+    if (importedFolderId && workspace.folders.some((folder) => folder.id === importedFolderId)) {
+      setActiveFolderId(importedFolderId)
+      setImportedFolderId(null)
+      return
+    }
     if (workspace.folders.length === 0) {
       if (activeFolderId !== null) setActiveFolderId(null)
       return
@@ -311,7 +327,7 @@ export default function App() {
     if (!activeFolderId || !workspace.folders.some((folder) => folder.id === activeFolderId)) {
       setActiveFolderId(workspace.folders[0]?.id ?? null)
     }
-  }, [activeFolderId, setActiveFolderId, workspace.folders])
+  }, [activeFolderId, importedFolderId, setActiveFolderId, workspace.folders])
 
   const visibleFolders = workspace.folders.filter(
     (folder) =>
@@ -592,11 +608,11 @@ export default function App() {
       workspace.photos.filter(
         (photo) =>
           isArchiveEligiblePhoto(photo) &&
-          matchesQuery(archivePhotoSearchParts(photo), deferredSearch),
+          (archiveTab === 'map' || matchesQuery(archivePhotoSearchParts(photo), deferredSearch)),
       ),
       'score',
     )
-  }, [deferredSearch, shouldLoadArchiveWorkspace, workspace.photos])
+  }, [archiveTab, deferredSearch, shouldLoadArchiveWorkspace, workspace.photos])
   const archiveSpecies = useMemo(() => {
     if (!shouldLoadArchiveWorkspace) return EMPTY_SPECIES
     return speciesRecords.filter((species) =>
@@ -606,7 +622,13 @@ export default function App() {
       ),
     )
   }, [deferredSearch, shouldLoadArchiveWorkspace, speciesRecords])
-  const reviewSourcePhotos = route === 'archive' ? archivePhotos : flatSelectionPhotos
+  const reviewSourcePhotos = useMemo(() => {
+    if (route !== 'archive') return flatSelectionPhotos
+    if (!reviewOrder.length) return archivePhotos
+    // A species or map dialog supplies the exact list the user opened.
+    const ids = new Set(reviewOrder)
+    return archivePhotos.filter((photo) => ids.has(photo.id))
+  }, [archivePhotos, flatSelectionPhotos, reviewOrder, route])
   const reviewAllowedIds = useMemo(
     () => new Set(reviewSourcePhotos.map((photo) => photo.id)),
     [reviewSourcePhotos],
@@ -627,7 +649,10 @@ export default function App() {
     })
   }, [photoById, reviewAllowedIds, reviewOrder, reviewPhoto, reviewSourcePhotos])
   const reviewSegmentPhotosByPhotoId = useMemo(
-    () => (reviewPhoto ? buildReviewSegmentPhotosByPhotoId(reviewSourcePhotos) : new Map<string, PhotoRecord[]>()),
+    () =>
+      reviewPhoto
+        ? buildReviewSegmentPhotosByPhotoId(reviewSourcePhotos)
+        : new Map<string, PhotoRecord[]>(),
     [reviewPhoto, reviewSourcePhotos],
   )
   const reviewGroupPhotos = useMemo(() => {
@@ -719,7 +744,7 @@ export default function App() {
     try {
       const lib = await importLibrary.mutateAsync({ root_path: path })
       setImportError(null)
-      setActiveFolderId(lib.id)
+      setImportedFolderId(lib.id)
     } catch (err) {
       // 后端不可用 / 路径无效 / 库已存在等失败,**绝不**降级到 fixture 数据
       // (历史 fixture 的 createImportedFolder 会注入"池鹭/翠鸟/崇明东滩"等假种子,
@@ -820,6 +845,7 @@ export default function App() {
       })
       await queryClient.invalidateQueries({ queryKey: ['library', folderId] })
       await queryClient.invalidateQueries({ queryKey: ['selection', folderId] })
+      void queryClient.invalidateQueries({ queryKey: ['archive'] })
       await queryClient.invalidateQueries({ queryKey: LIBRARIES_KEY })
     } catch (err) {
       logger.warn('Failed to refresh folder:', err)
@@ -901,6 +927,9 @@ export default function App() {
     birdIndex: number,
     species: SpeciesOverrideValue | null,
     bbox?: SpeciesOverrideBBox | null,
+    inputRevision?: number,
+    reviewedBoxes?: SpeciesOverrideBBox[],
+    snapshot?: ReviewSnapshot,
   ) {
     setOperationError(null)
     setFocusedPhotoId(photoId)
@@ -909,19 +938,42 @@ export default function App() {
       window.clearTimeout(saveFeedbackTimerRef.current)
       saveFeedbackTimerRef.current = null
     }
-    setSaveFeedback({ photoId, requestId, status: 'saving' })
+    const boxKey = birdBoxKey(bbox)
+    const target = {
+      photoId,
+      birdIndex,
+      inputRevision,
+      requestId,
+      boxKey,
+      snapshot: boxKey ? undefined : snapshot,
+    }
+    // A later grade or a save on a different bird must not acknowledge this failure.
+    const otherFailures = (failures: SpeciesSaveFailure[]) =>
+      failures.filter(
+        (item) =>
+          item.photoId !== photoId ||
+          item.inputRevision !== inputRevision ||
+          item.boxKey !== boxKey ||
+          (boxKey === null &&
+            (!snapshot || item.snapshot !== snapshot || item.birdIndex !== birdIndex)) ||
+          item.requestId > requestId,
+      )
+    setSaveFeedback({ ...target, status: 'saving' })
     void setSpeciesOverrideMutation
       .mutateAsync({
         photoId,
         birdIndex,
+        inputRevision,
+        reviewedBoxes,
         species,
         bbox: bbox ?? null,
         libraryId: photoById.get(photoId)?.folderId,
       })
       .then(() => {
         refreshUnversionedReview(photoId)
+        setSpeciesFailures(otherFailures)
         if (saveRequestSeqRef.current !== requestId) return
-        setSaveFeedback({ photoId, requestId, status: 'saved' })
+        setSaveFeedback({ ...target, status: 'saved' })
         if (saveFeedbackTimerRef.current !== null) {
           window.clearTimeout(saveFeedbackTimerRef.current)
         }
@@ -935,10 +987,16 @@ export default function App() {
         const message = t('selection.savePhotoFailed', {
           file: photoById.get(photoId)?.fileName ?? photoId,
         })
-        setOperationError(message)
-        if (saveRequestSeqRef.current !== requestId) return
-        setSaveFeedback({ photoId, requestId, status: 'error', message })
+        setSpeciesFailures((current) => [
+          ...otherFailures(current),
+          { ...target, status: 'error', message },
+        ])
+        if (saveRequestSeqRef.current === requestId) setSaveFeedback(null)
       })
+  }
+
+  function dismissSpeciesFailure(requestId: number) {
+    setSpeciesFailures((current) => current.filter((item) => item.requestId !== requestId))
   }
 
   function refreshUnversionedReview(photoId: string) {
@@ -956,13 +1014,13 @@ export default function App() {
   reviewOrderContextRef.current = { reviewPhotoId, route, archivePhotos, flatSelectionPhotos }
 
   const handleOpenReview = useCallback(
-    (photoId: string) => {
+    (photoId: string, archiveScope?: string[]) => {
       const ctx = reviewOrderContextRef.current
       if (!ctx.reviewPhotoId) {
         setReviewOrder(
-          (ctx.route === 'archive' ? ctx.archivePhotos : ctx.flatSelectionPhotos).map(
-            (photo) => photo.id,
-          ),
+          ctx.route === 'archive'
+            ? (archiveScope ?? ctx.archivePhotos.map((photo) => photo.id))
+            : ctx.flatSelectionPhotos.map((photo) => photo.id),
         )
       }
       startTransition(() => {
@@ -985,6 +1043,7 @@ export default function App() {
         popoverOpen = false
       }
       if (event.defaultPrevented || !isPlainSpaceKey(event) || popoverOpen) return
+      if (document.querySelector('dialog[open]')) return
       if (shouldIgnoreSelectionReviewShortcutTarget(event.target)) return
       event.preventDefault()
       const targetPhotoId =
@@ -1017,13 +1076,14 @@ export default function App() {
   ].join(':')
   const exportErrorResetKey = exportSessions.map((session) => session.id).join('|')
 
-  const exportDisabledReason = !activeFolder || activeFolderPhotos.length === 0
-    ? t('export.disabled.noPhotos')
-    : activeSourceMissing
-      ? t('selection.sourceMissing.exportDisabled')
-      : route === 'selection' && !selectionExportable
-        ? t('export.disabled.updating')
-        : undefined
+  const exportDisabledReason =
+    !activeFolder || activeFolderPhotos.length === 0
+      ? t('export.disabled.noPhotos')
+      : activeSourceMissing
+        ? t('selection.sourceMissing.exportDisabled')
+        : route === 'selection' && !selectionExportable
+          ? t('export.disabled.updating')
+          : undefined
   const searchDisabledOnMap = route === 'archive' && archiveTab === 'map'
 
   return (
@@ -1073,9 +1133,29 @@ export default function App() {
           ) : null}
         </div>
       ) : null}
-      {(operationError || setDecisionMutation.isPending || setSpeciesOverrideMutation.isPending) &&
+      {(operationError ||
+        speciesFailures.length > 0 ||
+        setDecisionMutation.isPending ||
+        setSpeciesOverrideMutation.isPending) &&
       !reviewPhoto ? (
         <div className="operation-feedback-stack">
+          {speciesFailures.map((failure) => (
+            <div key={failure.requestId} className="operation-feedback" role="alert">
+              <span>
+                {t('selection.birdSaveError', {
+                  bird: failure.birdIndex + 1,
+                  message: failure.message,
+                })}
+              </span>
+              <button
+                type="button"
+                className="button-ghost button-compact"
+                onClick={() => dismissSpeciesFailure(failure.requestId)}
+              >
+                {t('common.close')}
+              </button>
+            </div>
+          ))}
           {operationError ? (
             <div className="operation-feedback" role="alert">
               <span>{operationError}</span>
@@ -1219,7 +1299,12 @@ export default function App() {
               saveError={operationError}
               saving={setDecisionMutation.isPending || setSpeciesOverrideMutation.isPending}
               saveFeedback={saveFeedback}
-              onDismissError={() => {
+              speciesFailures={speciesFailures}
+              onDismissError={(requestId) => {
+                if (speciesFailures.some((item) => item.requestId === requestId)) {
+                  dismissSpeciesFailure(requestId)
+                  return
+                }
                 setOperationError(null)
                 setSaveFeedback((current) => (current?.status === 'error' ? null : current))
               }}

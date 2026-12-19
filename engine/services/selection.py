@@ -12,6 +12,8 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cached_property
+from weakref import WeakValueDictionary
 
 from engine.api.schemas.library import BestDetection, DetectionSummary, PhotoRow
 from engine.api.schemas.selection import (
@@ -25,6 +27,7 @@ from engine.services.library_projection import (
     ProjectedPhoto,
     load_library_photos,
     projection_revision,
+    projection_revision_row,
 )
 
 UNIDENTIFIED_KEY = "state:unidentified"
@@ -71,13 +74,29 @@ class SelectionPhoto:
     search_texts: tuple[str, ...]
     birds: tuple[BirdIdentity, ...]
     review_revision: str | None
+    revision_row: tuple[object, ...]
     scene_id: int | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class SelectionProjection:
     revision: str
     photos: tuple[SelectionPhoto, ...]
+
+    @cached_property
+    def _rows_by_id(self) -> dict[str, tuple[object, ...]]:
+        # Index only snapshots used for batch hydration, once across all pages.
+        return {photo.id: photo.revision_row for photo in self.photos}
+
+    def matches_batch(self, photo_ids: Sequence[str], photos: Sequence[ProjectedPhoto]) -> bool:
+        """Validate live rows against this pin, allowing display-only refreshes."""
+        requested = set(photo_ids)
+        if len(photos) != len(requested):
+            return False
+        return all(
+            row.id in requested and self._rows_by_id.get(row.id) == projection_revision_row(row)
+            for row in photos
+        )
 
 
 class SelectionProjectionCache:
@@ -85,6 +104,11 @@ class SelectionProjectionCache:
 
     def __init__(self) -> None:
         self._entries: OrderedDict[tuple[str, str], SelectionProjection] = OrderedDict()
+        self._inflight: WeakValueDictionary[str, asyncio.Event] = WeakValueDictionary()
+
+    def watch_invalidation(self, library_id: str) -> asyncio.Event:
+        """Only in-flight requests hold a strong reference to their invalidation event."""
+        return self._inflight.setdefault(library_id, asyncio.Event())
 
     def get(self, library_id: str, revision: str) -> SelectionProjection | None:
         return self._entries.get((library_id, revision))
@@ -103,11 +127,16 @@ class SelectionProjectionCache:
             self._entries.popitem(last=False)
 
     def discard_library(self, library_id: str) -> None:
+        if event := self._inflight.pop(library_id, None):
+            event.set()
         for key in tuple(self._entries):
             if key[0] == library_id:
                 del self._entries[key]
 
     def clear(self) -> None:
+        for event in self._inflight.values():
+            event.set()
+        self._inflight.clear()
         self._entries.clear()
 
 
@@ -167,6 +196,7 @@ def _selection_photo(photo: ProjectedPhoto) -> SelectionPhoto:
         search_texts=tuple(text.casefold() for text in texts),
         birds=birds,
         review_revision=photo.review_revision,
+        revision_row=projection_revision_row(photo),
         scene_id=photo.scene_id,
     )
 
@@ -243,7 +273,7 @@ def _normalized_score(photo: SelectionPhoto) -> float:
 def _parse_shot_timestamp(value: str) -> float | None:
     try:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return None
 
 

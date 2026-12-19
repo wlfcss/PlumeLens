@@ -40,6 +40,7 @@ from engine.api.schemas.export import (
 )
 from engine.core.database import Database
 from engine.core.file_identity import file_change_time_ns
+from engine.core.path_overlap import path_overlap
 from engine.pipeline.preprocess import IMAGE_EXTENSIONS, RAW_EXTENSIONS
 from engine.services.photo_input import source_fingerprint as analysis_input_fingerprint
 from engine.services.xmp import (
@@ -88,7 +89,11 @@ class ExportPhoto:
     analysis_source_fingerprint: str | None = None
     source_fingerprint: tuple[int, int, int, int, int] | None = None
     companion_fingerprint: tuple[int, int, int, int, int] | None = None
+    scan_fingerprint: str | None = None
+    input_needs_scan: bool = False
     frozen: bool = False
+    # Shared across one snapshot, including decisions outside the current filter.
+    independently_rated_raws: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -350,6 +355,7 @@ def _write_job_inputs(
                         "analysis_source_path": p.analysis_source_path,
                         "analysis_source_hash": p.analysis_source_hash,
                         "analysis_source_fingerprint": p.analysis_source_fingerprint,
+                        "scan_fingerprint": p.scan_fingerprint,
                         "source_fingerprint": p.source_fingerprint,
                         "companion_path": p.companion_path,
                         "companion_fingerprint": p.companion_fingerprint,
@@ -615,18 +621,15 @@ def _plan_files(photo: ExportPhoto, body: ExportLibraryRequest) -> tuple[bool, b
     """
     allowed = _allowed_formats(body)
     want_main = _format_ok(photo.file_name, allowed)
+    if photo.companion_path in photo.independently_rated_raws:
+        return want_main, False
     want_companion = body.include_companions and _format_ok(
         Path(photo.companion_path).name if photo.companion_path else None,
         allowed,
     )
-    # 没有 companion_path 记录时(v7 之前入库的老库),同伴只能靠磁盘探测,此刻还
-    # 判不出扩展名 —— 先放行,等 _discover_companion_path 拿到真实路径再过一次
-    # _format_ok。不放行的话老库勾了 CR3 会一个 RAW 都导不出来。
-    #
-    # 代价:前端只看得到 DB 字段,这类照片会被它算作"没有同伴"而不计入"将导出
-    # N 张"。偏差方向是后端多导而非少导,且仅限老库,可接受。
+    # Older libraries need one disk lookup before format membership can be final.
     if body.include_companions and photo.companion_path is None:
-        want_companion = True
+        want_companion = not (photo.frozen or photo.scan_fingerprint)
     return want_main, want_companion
 
 
@@ -680,16 +683,16 @@ def _parse_json(raw: str | None) -> dict[str, Any]:
 
 
 def _shot_at(photo: ExportPhoto) -> str:
-    dto = _parse_json(photo.exif_json).get("DateTimeOriginal")
-    if isinstance(dto, str) and dto:
-        return dto.replace(":", "-", 2).replace(" ", "T")
-    return photo.file_mtime
+    from engine.services.library_projection import resolve_shot_at
+
+    return resolve_shot_at(_parse_json(photo.exif_json), photo.file_mtime)
 
 
 def _source_parent_rel(source: Path, root: Path, preserve_structure: bool) -> Path:
     if preserve_structure:
         try:
-            return source.parent.resolve().relative_to(root)
+            rel = source.parent.resolve().relative_to(root)
+            return Path(*(_safe_path_part(part) for part in rel.parts))
         except ValueError:
             pass
     return Path()
@@ -710,29 +713,41 @@ def _dest_rel(
     return parent_rel / file_name
 
 
-def _unique_dest(output_dir: Path, rel: Path, used: set[Path]) -> Path:
+def _reservation_key(rel: Path) -> str:
+    # An embedded JPEG reserves a sidecar name that doesn't exist on disk.
+    # Keep it distinct from other shots even after copying to APFS or NTFS.
+    return unicodedata.normalize("NFC", rel.as_posix().casefold())
+
+
+def _unique_dest(
+    output_dir: Path, rel: Path, used: set[str], *, related: tuple[str, ...] = ()
+) -> Path:
+    """Reserve one suffix for all files belonging to the same exposure."""
     rel = Path(*[part for part in rel.parts if part not in ("", ".", "..")])
     if not rel.parts:
         rel = Path("exported-file")
-    base_stem = rel.stem
-    base_ext = rel.suffix
-    base_parent = rel.parent
     candidate = rel
     suffix = 1
-    while candidate in used or (output_dir / candidate).exists():
-        candidate = base_parent / f"{base_stem}-{suffix}{base_ext}"
+    while True:
+        paths = {candidate, *(candidate.with_suffix(ext) for ext in related)}
+        keys = {_reservation_key(path) for path in paths}
+        if used.isdisjoint(keys) and not any((output_dir / path).exists() for path in paths):
+            used.update(keys)
+            return output_dir / candidate
+        candidate = rel.with_name(f"{rel.stem}-{suffix}{rel.suffix}")
         suffix += 1
-    used.add(candidate)
-    return output_dir / candidate
 
 
-def _unique_output_dir(base: Path) -> Path:
+def _create_output_dir(base: Path) -> Path:
     candidate = base
     suffix = 1
-    while candidate.exists():
-        candidate = base.with_name(f"{base.name}-{suffix}")
-        suffix += 1
-    return candidate
+    while True:
+        try:
+            candidate.mkdir(parents=True, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            candidate = base.with_name(f"{base.name}-{suffix}")
+            suffix += 1
 
 
 class _ExportCancelled(Exception):
@@ -874,9 +889,9 @@ def _prune_empty_dirs(start: Path, stop: Path) -> None:
         cursor = cursor.parent
 
 
-def _release_dest(path: Path, output_dir: Path, used: set[Path]) -> None:
+def _release_dest(path: Path, output_dir: Path, used: set[str]) -> None:
     with suppress(ValueError):
-        used.discard(path.relative_to(output_dir))
+        used.discard(_reservation_key(path.relative_to(output_dir)))
 
 
 def _existing_parent(path: Path) -> Path:
@@ -909,7 +924,7 @@ def _case_exact_existing_path(candidate: Path, inode: tuple[int, int]) -> Path:
 
 
 def _discover_companion_path(photo: ExportPhoto, source: Path) -> Path | None:
-    if photo.frozen and photo.companion_path is None:
+    if (photo.frozen or photo.scan_fingerprint) and photo.companion_path is None:
         return None
     if photo.companion_path:
         return Path(photo.companion_path)
@@ -950,11 +965,6 @@ def _discover_existing_xmp_sidecar(media_path: Path) -> Path | None:
         if candidate.is_file():
             return candidate
     return None
-
-
-def _xmp_dest_for(output_dir: Path, base: Path, used: set[Path]) -> Path:
-    rel = base.relative_to(output_dir) if base.is_absolute() else base
-    return _unique_dest(output_dir, _xmp_sidecar_path(rel), used)
 
 
 def _xmp_keywords(photo: ExportPhoto) -> list[str]:
@@ -1109,14 +1119,15 @@ def _estimate_export_bytes(
     allowed = _allowed_formats(body)
     for photo in selected:
         source = Path(photo.file_path)
+        companion = _discover_companion_path(photo, source)
+        if _missing_input(photo, source, companion, body):
+            continue
         if body.copy_files:
             want_main, want_companion = _plan_files(photo, body)
             if want_main:
                 total += _file_size(source)
-            if want_companion:
-                companion = _discover_companion_path(photo, source)
-                if companion is not None and _format_ok(companion.name, allowed):
-                    total += _file_size(companion)
+            if want_companion and companion is not None and _format_ok(companion.name, allowed):
+                total += _file_size(companion)
         if body.include_xmp_sidecars:
             total += 16 * 1024
     return int(total * _EXPORT_SPACE_MARGIN)
@@ -1174,7 +1185,7 @@ def _rel_to_output(path: str | None, output_dir: Path) -> str | None:
     try:
         return Path(path).relative_to(output_dir).as_posix()
     except ValueError:
-        return path
+        return Path(path).name
 
 
 def _rel_to_source_root(path: str | None, root: Path) -> str | None:
@@ -1204,11 +1215,11 @@ def _manifest_row_to_chinese(
         "文件名": row.file_name,
         "源文件路径": source_rel,
         "源文件夹": _source_parent_label(source_rel),
-        "导出文件路径": row.dest_path,
+        "导出文件路径": _rel_to_output(row.dest_path, output_dir),
         "导出相对路径": _rel_to_output(row.dest_path, output_dir),
         "同伴源文件路径": _rel_to_source_root(row.companion_source_path, root),
-        "同伴导出路径": row.companion_dest_path,
-        "XMP导出路径": row.xmp_dest_path,
+        "同伴导出路径": _rel_to_output(row.companion_dest_path, output_dir),
+        "XMP导出路径": _rel_to_output(row.xmp_dest_path, output_dir),
         "评级": _grade_label(row.grade),
         "自动评级": _grade_label(row.auto_grade),
         "人工决策": _grade_label(row.decision),
@@ -1269,17 +1280,37 @@ def _prepare_export(
     """
     root = Path(root_path).expanduser().resolve()
     target = Path(target_dir).expanduser().resolve()
-    if _is_relative_to(target, root):
+    overlap = path_overlap(target, root)
+    if overlap == "inside":
         msg = "Export target must not be inside the source library"
         raise ExportError("target_inside_source", msg)
     # 反向包含同样要拦:target=/Volumes/dst, root=/Volumes/dst/lib 时 target 是 root
     # 的祖先,导出会在祖先目录下创建子目录,虽不直接覆写源文件,但仍违反"导出与源
     # 隔离"的语义。target == root 一并拦下(导出到同一根目录)。
-    if target == root or _is_relative_to(root, target):
+    if overlap == "contains":
         msg = "Export target must not contain the source library"
         raise ExportError("target_contains_source", msg)
 
     selected = [photo for photo in photos if _matches_request(photo, body)]
+    # Resolve legacy pairs before counting or freezing membership. A JPEG without
+    # a matching RAW must not create a stray sidecar in a RAW-only export.
+    if body.copy_files and body.include_companions:
+        matched: list[ExportPhoto] = []
+        claimed: set[str] = set()
+        for photo in selected:
+            companion = _discover_companion_path(photo, Path(photo.file_path))
+            if companion is not None:
+                photo.companion_path = str(companion)
+            want_main, want_companion = _plan_files(photo, body)
+            if want_companion and photo.companion_path:
+                claimed.add(photo.companion_path)
+                matched.append(photo)
+            elif want_main:
+                matched.append(photo)
+        # A rescan can retain an old standalone RAW row alongside its new JPEG.
+        # A manual RAW grade takes precedence in _plan_files. Otherwise the pair
+        # owns delivery so the same file never receives two competing ratings.
+        selected = [p for p in matched if p.file_path not in claimed]
     _ensure_target_has_space(target, _estimate_export_bytes(selected, body))
     return selected, root, target
 
@@ -1318,7 +1349,42 @@ def _hash_matches(path: Path, expected_hash: str | None) -> bool:
     return digest.hexdigest() == expected_hash
 
 
-def _validate_analysis_inputs(photo: ExportPhoto, source: Path, companion: Path | None) -> None:
+def _requires_primary(photo: ExportPhoto, body: ExportLibraryRequest | None) -> bool:
+    """Only a RAW-only delivery inferred from that RAW is independent of the JPEG."""
+    if body is None or not body.copy_files or _analysis_source_slot(photo) != 1:
+        return True
+    want_main, want_companion = _plan_files(photo, body)
+    return want_main or not want_companion
+
+
+def _missing_input(
+    photo: ExportPhoto,
+    source: Path,
+    companion: Path | None,
+    body: ExportLibraryRequest | None,
+    *,
+    freezing: bool = False,
+) -> str | None:
+    """Skip the whole group if a delivery or inference input is unavailable."""
+    frozen = freezing or photo.frozen
+    if _requires_primary(photo, body) and (
+        (frozen and photo.source_fingerprint is None) or not source.is_file()
+    ):
+        return "source_missing"
+    deliver = body is None or (body.copy_files and _plan_files(photo, body)[1])
+    needs_companion = _analysis_source_slot(photo) == 1 or (deliver and companion is not None)
+    if needs_companion and (
+        companion is None
+        or (frozen and photo.companion_fingerprint is None)
+        or not companion.is_file()
+    ):
+        return "companion_missing"
+    return None
+
+
+def _validate_analysis_inputs(
+    photo: ExportPhoto, source: Path, companion: Path | None, body: ExportLibraryRequest | None
+) -> None:
     """Reject changed inference inputs before applying their old species/grade.
 
     Normal inputs require only stat. A relink or a metadata-only change may
@@ -1326,22 +1392,38 @@ def _validate_analysis_inputs(photo: ExportPhoto, source: Path, companion: Path 
     full hash, outside all SQL transactions. Legacy results without provenance
     retain their existing primary-hash check during copying.
     """
-    if not photo.analysis_source_fingerprint:
+    require_primary = _requires_primary(photo, body)
+    deliver_companion = body is None or (body.copy_files and _plan_files(photo, body)[1])
+    # A partial relink preserves decisions on absent rows, including their
+    # needs-scan flag. Skip these rows in the job without blocking available files.
+    if _missing_input(photo, source, companion, body, freezing=True):
         return
-    # Missing files are handled per-photo during _run_export (source_missing /
-    # companion_missing) rather than aborting the whole export at preflight.
-    if not source.exists():
+    if photo.input_needs_scan:
+        raise ExportError("source_changed", "Photo needs a rescan before export")
+    if not (photo.analysis_source_fingerprint or photo.scan_fingerprint):
         return
     source_slot = _analysis_source_slot(photo)
-    active_companion = companion if (companion is not None and companion.exists()) else None
-    current = analysis_input_fingerprint(source, active_companion)
+    active_companion = companion if (companion is not None and companion.is_file()) else None
     try:
-        previous_inputs = json.loads(photo.analysis_source_fingerprint)
-        current_inputs = json.loads(current)
-        if not isinstance(previous_inputs, list) or len(previous_inputs) != 2:
-            raise ValueError("Invalid inference input identity")
-        slots_to_check = (source_slot,) if source_slot in (0, 1) else (0, 1)
-        for slot in slots_to_check:
+        current_inputs = json.loads(analysis_input_fingerprint(source, active_companion))
+        # Check the actual inference source and every scanned file being delivered.
+        # The JPEG's analysis hash does not establish the identity of its paired RAW.
+        checks: set[tuple[str, int]] = set()
+        if photo.analysis_source_fingerprint:
+            for slot in (source_slot,) if source_slot in (0, 1) else (0, 1):
+                checks.add((photo.analysis_source_fingerprint, slot))
+        # On upgraded libraries a first analysis can record both stamps before
+        # a v15 scan has run. Its companion stamp still protects RAW delivery.
+        identity = photo.scan_fingerprint or photo.analysis_source_fingerprint
+        if identity:
+            if require_primary:
+                checks.add((identity, 0))
+            if source_slot == 1 or deliver_companion:
+                checks.add((identity, 1))
+        for recorded, slot in checks:
+            previous_inputs = json.loads(recorded)
+            if not isinstance(previous_inputs, list) or len(previous_inputs) != 2:
+                raise ValueError("Invalid export input identity")
             previous = previous_inputs[slot]
             present = current_inputs[slot]
             if previous == present:
@@ -1363,7 +1445,8 @@ def _validate_analysis_inputs(photo: ExportPhoto, source: Path, companion: Path 
                 continue
             if path is None or not _hash_matches(path, _expected_copy_hash(photo, slot)):
                 raise ExportError("source_changed", "Inference input changed; rescan before export")
-        if current != analysis_input_fingerprint(source, active_companion):
+        after = json.loads(analysis_input_fingerprint(source, active_companion))
+        if any(current_inputs[slot] != after[slot] for _, slot in checks):
             raise ExportError("source_changed", "Inference input changed while freezing export")
         if (
             source_slot == 0
@@ -1378,7 +1461,9 @@ def _validate_analysis_inputs(photo: ExportPhoto, source: Path, companion: Path 
         ) from exc
 
 
-def _freeze_file_inputs(photos: list[ExportPhoto]) -> None:
+def _freeze_file_inputs(
+    photos: list[ExportPhoto], body: ExportLibraryRequest | None = None
+) -> None:
     """Freeze physical inputs before the job starts; discovery is never repeated mid-job."""
     for photo in photos:
         if photo.frozen:
@@ -1387,12 +1472,13 @@ def _freeze_file_inputs(photos: list[ExportPhoto]) -> None:
         companion = _discover_companion_path(photo, source)
         if companion is not None:
             photo.companion_path = str(companion)
-        _validate_analysis_inputs(photo, source, companion)
         with suppress(OSError):
-            photo.source_fingerprint = _fingerprint(source)
-        if companion is not None:
-            with suppress(OSError):
+            if source.is_file():
+                photo.source_fingerprint = _fingerprint(source)
+        with suppress(OSError):
+            if companion is not None and companion.is_file():
                 photo.companion_fingerprint = _fingerprint(companion)
+        _validate_analysis_inputs(photo, source, companion, body)
         photo.frozen = True
 
 
@@ -1412,16 +1498,14 @@ def _run_export(
         photos=photos,
         body=body,
     )
-    _freeze_file_inputs(selected)
+    _freeze_file_inputs(selected, body)
 
-    output_dir = _unique_output_dir(target / f"{_safe_name(library_name)}-{_now_stamp()}")
-    output_dir.mkdir(parents=True, exist_ok=False)
+    output_dir = _create_output_dir(target / f"{_safe_name(library_name)}-{_now_stamp()}")
     if job is not None:
         job.set_output_dir(str(output_dir))
 
-    allowed_formats = _allowed_formats(body)
     rows: list[ExportManifestRow] = []
-    used: set[Path] = set()
+    used: set[str] = set()
     exported = 0
     companions = 0
     xmp_count = 0
@@ -1448,37 +1532,34 @@ def _run_export(
         jpeg_xmp_status: Literal["embedded", "preserved"] | None = None
         error: str | None = None
         created_paths: list[Path] = []
+        reservations: set[Path] = set()
         try:
-            if not source.exists() or photo.source_fingerprint is None:
+            require_primary = _requires_primary(photo, body)
+            companion = _discover_companion_path(photo, source)
+            error = _missing_input(photo, source, companion, body)
+            if error is not None:
                 missing += 1
-                error = "source_missing"
             else:
-                if _fingerprint(source) != photo.source_fingerprint:
+                if require_primary and _fingerprint(source) != photo.source_fingerprint:
                     raise ExportError("source_changed", "Source file changed since export started")
                 want_main, want_companion = _plan_files(photo, body)
                 if body.copy_files and want_companion:
-                    companion_source = _discover_companion_path(photo, source)
-                    if photo.companion_path and (
-                        companion_source is None or not companion_source.exists()
-                    ):
-                        error = "companion_missing"
-                        missing += 1
-                    elif companion_source is not None and not _format_ok(
-                        companion_source.name, allowed_formats
-                    ):
-                        # 磁盘探测出来的同伴不在格式白名单内(companion_path 为空时
-                        # 才会走到这) —— 不是错误,只是不导。
-                        companion_source = None
+                    companion_source = companion
 
-                if error is None and body.copy_files and want_main:
-                    rel = _dest_rel(
-                        source,
-                        root,
-                        _effective_grade(photo),
-                        body.layout,
-                        body.preserve_structure,
-                    )
-                    dest_path = _unique_dest(output_dir, rel, used)
+                media = source if want_main or companion_source is None else companion_source
+                rel = _dest_rel(
+                    media, root, _effective_grade(photo), body.layout, body.preserve_structure
+                )
+                # Even embedded JPEG metadata needs the stem reserved. Otherwise
+                # an unrelated RAW's sidecar can override the JPEG when imported.
+                related = (".xmp",)
+                if companion_source is not None:
+                    related += (companion_source.suffix,)
+                base = _unique_dest(output_dir, rel, used, related=related)
+                reservations = {base, *(base.with_suffix(ext) for ext in related)}
+
+                if body.copy_files and want_main:
+                    dest_path = base
                     if (
                         body.include_xmp_sidecars
                         and companion_source is None
@@ -1498,22 +1579,9 @@ def _run_export(
 
                 # 同伴复制独立于主文件 —— 只勾 CR3 时主文件(JPG)被跳过,配套 CR3
                 # 仍然要导出,所以不能再嵌在"主文件复制成功"的分支里。
-                if (
-                    error is None
-                    and body.copy_files
-                    and companion_source
-                    and companion_source.exists()
-                ):
-                    comp_rel = _dest_rel(
-                        companion_source,
-                        root,
-                        _effective_grade(photo),
-                        body.layout,
-                        body.preserve_structure,
-                    )
-                    companion_dest = _unique_dest(output_dir, comp_rel, used)
-                    if photo.companion_fingerprint is None:
-                        raise ExportError("source_changed", "Companion appeared after snapshot")
+                if body.copy_files and companion_source is not None:
+                    # A disappearing RAW must fail this group and roll back its JPEG.
+                    companion_dest = base.with_suffix(companion_source.suffix)
                     _copy_file(
                         companion_source,
                         companion_dest,
@@ -1524,12 +1592,24 @@ def _run_export(
                     created_paths.append(companion_dest)
                     exported_companion = True
 
-                if error is None and body.include_xmp_sidecars:
-                    xmp_source = (
-                        companion_source
-                        if companion_source is not None and companion_source.exists()
-                        else source
-                    )
+                # _copy_file verifies the delivered files. A different file may
+                # have supplied the inference, even during single-format export.
+                inference_slot = _analysis_source_slot(photo)
+                if inference_slot == 1 and not exported_companion:
+                    if (
+                        not photo.companion_path
+                        or _fingerprint(Path(photo.companion_path)) != photo.companion_fingerprint
+                    ):
+                        raise ExportError("source_changed", "RAW inference input changed")
+                elif (
+                    inference_slot == 0
+                    and not exported_main
+                    and _fingerprint(source) != photo.source_fingerprint
+                ):
+                    raise ExportError("source_changed", "Primary inference input changed")
+
+                if body.include_xmp_sidecars:
+                    xmp_source = companion_source or source
                     if jpeg_xmp_status == "embedded":
                         xmp_dest = dest_path
                     elif jpeg_xmp_status == "preserved":
@@ -1538,18 +1618,7 @@ def _run_export(
                         error = "xmp_preserved"
                         failed += 1
                     else:
-                        xmp_base = (
-                            companion_dest
-                            or dest_path
-                            or _dest_rel(
-                                xmp_source,
-                                root,
-                                _effective_grade(photo),
-                                body.layout,
-                                body.preserve_structure,
-                            )
-                        )
-                        xmp_dest = _xmp_dest_for(output_dir, xmp_base, used)
+                        xmp_dest = _xmp_sidecar_path(base)
                         generated_xmp = jpeg_packet or _xmp_packet(photo, xmp_source)
                         existing_sidecar = _discover_existing_xmp_sidecar(xmp_source)
                         if existing_sidecar is None and photo.companion_path:
@@ -1594,9 +1663,9 @@ def _run_export(
                 if exported_xmp:
                     xmp_count += 1
         except Exception as exc:
-            reserved_paths = [p for p in (dest_path, companion_dest, xmp_dest) if p is not None]
-            for path in reversed(list(dict.fromkeys([*created_paths, *reserved_paths]))):
+            for path in reversed(created_paths):
                 _unlink_silent(path)
+            for path in reservations:
                 _release_dest(path, output_dir, used)
                 _prune_empty_dirs(path.parent, output_dir)
             if isinstance(exc, _ExportCancelled):
@@ -1672,6 +1741,8 @@ def _run_export(
                 "任务状态": (
                     "已取消（仅含取消前已导出的部分）"
                     if cancelled
+                    else "导出失败"
+                    if missing and missing == len(selected)
                     else "部分失败"
                     if failed or missing
                     else "已完成"
@@ -1704,8 +1775,8 @@ def _run_export(
                 "图库ID": library_id,
                 "图库名称": library_name,
                 "源图库路径": "(已脱敏)",
-                "目标目录": target_dir,
-                "输出目录": str(output_dir),
+                "目标目录": "..",
+                "输出目录": ".",
                 "导出布局": _LAYOUT_LABELS[body.layout],
                 "复制照片文件": _yes_no(body.copy_files),
                 "选择评级": [_GRADE_LABELS.get(grade, grade) for grade in body.grades],
@@ -1744,30 +1815,24 @@ async def _load_export_context(
     library_id: str,
 ) -> None:
     """Check source availability without holding a database transaction across file IO."""
-    async with db.conn.execute(
-        "SELECT id, display_name, root_path, status FROM libraries WHERE id = ?",
-        (library_id,),
-    ) as cur:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute("SELECT root_path, status FROM libraries WHERE id=?", (library_id,)) as cur,
+    ):
         library = await cur.fetchone()
     if library is None:
-        msg = "Library not found"
-        raise ExportError("library_not_found", msg)
-
-    root_path = str(library["root_path"])
-    if not await asyncio.to_thread(Path(root_path).exists):
+        raise ExportError("library_not_found", "Library not found")
+    root_path, status = library["root_path"], library["status"]
+    available = await asyncio.to_thread(Path(root_path).is_dir)
+    if (available and status == "path_missing") or (not available and status != "path_missing"):
         async with db.transaction() as conn:
             await conn.execute(
-                "UPDATE libraries SET status = 'path_missing' WHERE id = ?",
-                (library_id,),
+                "UPDATE libraries SET status=? WHERE id=? AND root_path=? AND status=?",
+                ("ready" if available else "path_missing", library_id, root_path, status),
             )
+    if not available:
         msg = "Library source path is missing; relink the folder before export"
         raise ExportError("source_path_missing", msg)
-    if str(library["status"]) == "path_missing":
-        async with db.transaction() as conn:
-            await conn.execute(
-                "UPDATE libraries SET status = 'ready' WHERE id = ?",
-                (library_id,),
-            )
 
 
 async def _load_export_photos(
@@ -1777,7 +1842,8 @@ async def _load_export_photos(
     conn = connection if connection is not None else db.conn
     async with conn.execute(
         "SELECT p.id, p.file_path, p.file_name, p.file_mtime, p.exif_json, "
-        "p.companion_path, p.file_hash, p.input_revision, ar.pipeline_version, "
+        "p.companion_path, p.file_hash, p.input_revision, p.input_needs_scan, p.scan_fingerprint, "
+        "ar.pipeline_version, "
         "ar.source_path, ar.source_hash, ar.source_fingerprint AS analysis_source_fingerprint, "
         "pd.decision, ar.grade, ar.quality_score, ar.bird_count, ar.species "
         "FROM photos p "
@@ -1809,6 +1875,8 @@ async def _load_export_photos(
             species=(str(row["species"]) if row["species"] is not None else None),
             file_hash=(str(row["file_hash"]) if row["file_hash"] is not None else None),
             input_revision=int(row["input_revision"]),
+            input_needs_scan=bool(row["input_needs_scan"]),
+            scan_fingerprint=row["scan_fingerprint"],
             pipeline_version=(
                 str(row["pipeline_version"]) if row["pipeline_version"] is not None else None
             ),
@@ -1863,6 +1931,11 @@ async def _freeze_export_photos(
             raise ExportError("library_not_found", "Library not found") from exc
         raw = {p.id: p for p in await _load_export_photos(db, library_id, connection=conn)}
     effective = {p.id: p for p in projected}
+    rated_raws = frozenset(
+        p.file_path
+        for p in raw.values()
+        if p.decision and Path(p.file_name).suffix.lower() in RAW_EXTENSIONS
+    )
     photos: list[ExportPhoto] = []
     for photo_id in ids:
         photo = raw.get(photo_id)
@@ -1874,6 +1947,7 @@ async def _freeze_export_photos(
         )
         names = list(dict.fromkeys(d.species for d in detections if d.species))
         photo.species = "；".join(names) if names else display.species
+        photo.independently_rated_raws = rated_raws
         photos.append(photo)
     return str(library["display_name"]), str(library["root_path"]), photos
 
@@ -1894,8 +1968,8 @@ async def list_export_formats(db: Database, library_id: str) -> list[ExportForma
                 raise ExportError("library_not_found", msg)
 
         async with conn.execute(
-            "SELECT file_name, file_size, companion_path, companion_format, companion_size "
-            "FROM photos WHERE library_id = ?",
+            "SELECT file_path, file_name, file_size, companion_path, companion_format, "
+            "companion_size FROM photos WHERE library_id = ?",
             (library_id,),
         ) as cur:
             rows = await cur.fetchall()
@@ -1909,8 +1983,13 @@ async def list_export_formats(db: Database, library_id: str) -> list[ExportForma
         entry[0] += 1
         entry[1] += int(size or 0)
 
+    counted = {row["file_path"] for row in rows}
     for row in rows:
         _add(_ext_key(str(row["file_name"])), row["file_size"])
+        if row["companion_path"] in counted:
+            continue
+        if row["companion_path"]:
+            counted.add(row["companion_path"])
         companion_ext = row["companion_format"] or (
             _ext_key(Path(str(row["companion_path"])).name) if row["companion_path"] else None
         )
@@ -1926,12 +2005,16 @@ async def list_export_formats(db: Database, library_id: str) -> list[ExportForma
 
 
 # 后台 job 的 asyncio.Task 强引用 — create_task 只持弱引用,不存住会被 GC 提前回收。
-_BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
+_BACKGROUND_TASKS: dict[asyncio.Task[None], str] = {}
 
 
-async def wait_for_export_jobs(wait_seconds: float = 3.0) -> bool:
+async def wait_for_export_jobs(wait_seconds: float = 3.0, *, library_id: str | None = None) -> bool:
     """Allow cancelled workers to publish their terminal snapshots before closing the loop."""
-    tasks = list(_BACKGROUND_TASKS)
+    tasks = [
+        task
+        for task, owner in _BACKGROUND_TASKS.items()
+        if library_id is None or library_id == owner
+    ]
     if not tasks:
         return True
     _, pending = await asyncio.wait(tasks, timeout=wait_seconds)
@@ -1982,19 +2065,19 @@ async def _run_job(
             stages_ms={"total": round((time.perf_counter() - export_t0) * 1000, 1)},
         )
     else:
-        status = (
-            JOB_CANCELLED
-            if job.is_cancelled
-            else JOB_FAILED
-            if result.failed_count > 0
-            else JOB_SUCCEEDED
-        )
-        job.finish(
-            status,
-            result=result,
-            code="partial_export" if status == JOB_FAILED else None,
-            message="Some photos could not be exported" if status == JOB_FAILED else None,
-        )
+        status = JOB_SUCCEEDED
+        code = message = None
+        if job.is_cancelled:
+            status = JOB_CANCELLED
+        elif result.selected_count and result.skipped_missing == result.selected_count:
+            status = JOB_FAILED
+            code = "all_sources_missing"
+            message = "All selected photos have missing source files"
+        elif result.failed_count:
+            status = JOB_FAILED
+            code = "partial_export"
+            message = "Some photos could not be exported"
+        job.finish(status, result=result, code=code, message=message)
         await logger.ainfo(
             "export_job_done",
             category="task_metric",
@@ -2038,7 +2121,7 @@ async def start_export_job(
         photos=photos,
         body=body,
     )
-    await asyncio.to_thread(_freeze_file_inputs, selected)
+    await asyncio.to_thread(_freeze_file_inputs, selected, body)
     total_bytes = await asyncio.to_thread(_estimate_export_bytes, selected, body)
 
     job = ExportJob(
@@ -2050,16 +2133,41 @@ async def start_export_job(
         projection_revision=body.projection_revision if body.scope == "selection" else None,
     )
     job.snapshot_path = _job_snapshot_path(job.job_id)
-    try:
-        await asyncio.to_thread(_write_job_inputs, job, selected, body)
-        _register_job(job, check_running=True)
-    except ExportError:
-        _unlink_silent(_job_snapshot_path(job.job_id).with_suffix(".inputs.json"))
-        raise
-    except OSError as exc:
-        raise ExportError(
-            "snapshot_write_failed", "Unable to record export input snapshot"
-        ) from exc
+    # Preflight may have spent minutes checking source bytes. Recheck after
+    # any overlapping deletion, then register the worker before yielding again.
+    async with db.export_registration_lock:
+        async with (
+            db.read_snapshot() as conn,
+            conn.execute("SELECT root_path FROM libraries WHERE id=?", (library_id,)) as cur,
+        ):
+            library = await cur.fetchone()
+        if library is None:
+            raise ExportError("library_not_found", "Library removed during export preparation")
+        if library["root_path"] != root_path:
+            raise ExportError("selection_changed", "Library moved during export preparation")
+        try:
+            await asyncio.to_thread(_write_job_inputs, job, selected, body)
+            _register_job(job, check_running=True)
+        except ExportError:
+            _unlink_silent(_job_snapshot_path(job.job_id).with_suffix(".inputs.json"))
+            raise
+        except OSError as exc:
+            raise ExportError(
+                "snapshot_write_failed", "Unable to record export input snapshot"
+            ) from exc
+        task = asyncio.create_task(
+            _run_job(
+                job,
+                library_id=library_id,
+                library_name=library_name,
+                root_path=root_path,
+                body=body,
+                photos=selected,
+            )
+        )
+        _BACKGROUND_TASKS[task] = library_id
+        task.add_done_callback(_BACKGROUND_TASKS.pop)
+
     await logger.ainfo(
         "Export job started",
         job_id=job.job_id,
@@ -2073,18 +2181,6 @@ async def start_export_job(
         include_xmp_sidecars=body.include_xmp_sidecars,
     )
 
-    task = asyncio.create_task(
-        _run_job(
-            job,
-            library_id=library_id,
-            library_name=library_name,
-            root_path=root_path,
-            body=body,
-            photos=selected,
-        )
-    )
-    _BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_TASKS.discard)
     return job
 
 

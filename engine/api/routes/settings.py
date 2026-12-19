@@ -243,6 +243,11 @@ async def clear_local_history(request: Request, body: ClearHistoryRequest) -> Cl
         raise HTTPException(status_code=400, detail="Explicit confirmation is required")
 
     db = await _db(request)
+    async with db.export_registration_lock:
+        return await _clear_history(request, db)
+
+
+async def _clear_history(request: Request, db: Database) -> ClearHistoryResponse:
     from engine.services.analysis_worker import cancel_all_workers
     from engine.services.exporter import (
         cancel_all_export_jobs,
@@ -250,25 +255,30 @@ async def clear_local_history(request: Request, body: ClearHistoryRequest) -> Cl
         wait_for_export_jobs,
     )
 
+    # On export timeout the library stays live. Preserve its analysis claims.
+    cancel_all_export_jobs()
+    if not await wait_for_export_jobs():
+        raise HTTPException(
+            status_code=409,
+            detail="Export jobs are still stopping. Please try again shortly.",
+        )
     workers_stopped = await cancel_all_workers()
     if not workers_stopped:
         raise HTTPException(
             status_code=409,
             detail="Analysis workers are still stopping. Please try again shortly.",
         )
-    cancel_all_export_jobs()
-    await wait_for_export_jobs()
-
-    counts = {
-        "libraries": await _count_rows(db, "libraries"),
-        "photos": await _count_rows(db, "photos"),
-        "analysis_results": await _count_rows(db, "analysis_results"),
-        "photo_decisions": await _count_rows(db, "photo_decisions"),
-        "photo_species_overrides": await _count_rows(db, "photo_species_overrides"),
-        "task_queue": await _count_rows(db, "task_queue"),
-    }
 
     async with db.transaction():
+        counts = {
+            "libraries": await _count_rows(db, "libraries"),
+            "photos": await _count_rows(db, "photos"),
+            "analysis_results": await _count_rows(db, "analysis_results"),
+            "photo_decisions": await _count_rows(db, "photo_decisions"),
+            "photo_species_overrides": await _count_rows(db, "photo_species_overrides"),
+            "task_queue": await _count_rows(db, "task_queue"),
+        }
+
         await db.conn.execute("DELETE FROM task_queue")
         await db.conn.execute("DELETE FROM photo_species_overrides")
         await db.conn.execute("DELETE FROM photo_decisions")

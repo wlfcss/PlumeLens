@@ -38,9 +38,28 @@ function generateRequestId(): string {
   return Math.random().toString(16).slice(2, 10).padEnd(8, '0')
 }
 
+// The renderer requests the initial status on startup. An intervening broadcast
+// wins over a late reply, including when that broadcast disables logging.
+let logBatchRevision: number | null | undefined
+ipcRenderer.on('logging-state-changed', (_event, status: LoggingStatusSnapshot) => {
+  logBatchRevision = status.logBatchRevision
+})
+
+async function getLoggingStatus(): Promise<LoggingStatusSnapshot> {
+  const status: LoggingStatusSnapshot = await ipcRenderer.invoke('logs:get-status')
+  if (logBatchRevision === undefined) logBatchRevision = status.logBatchRevision
+  return status
+}
+
 function sendPreloadLog(entry: RendererLogInput): void {
+  if (logBatchRevision == null) return
   try {
-    ipcRenderer.send('client-log:batch', [{ ...entry, ts: new Date().toISOString() }], 'preload')
+    ipcRenderer.send(
+      'client-log:batch',
+      [{ ...entry, ts: new Date().toISOString() }],
+      'preload',
+      logBatchRevision,
+    )
   } catch {
     /* best effort */
   }
@@ -107,13 +126,11 @@ async function ensureAuth(): Promise<{ url: string; token: string | null }> {
       ipcRenderer.invoke('get-backend-url') as Promise<string | null>,
       ipcRenderer.invoke('get-backend-auth-token') as Promise<string | null>,
     ])
-    if (generation === cacheGeneration) {
-      cachedBackendUrl = url
-      cachedAuthToken = token
-    }
-    if (!url) {
+    if (generation !== cacheGeneration || !url) {
       throw new Error('Engine backend URL not available yet')
     }
+    cachedBackendUrl = url
+    cachedAuthToken = token
     return { url, token }
   }
   return { url: cachedBackendUrl, token: cachedAuthToken }
@@ -134,15 +151,11 @@ async function performEngineRequest(
   init: EngineRequestInit = {},
   receiveSummaryLine?: (line: string) => void,
 ): Promise<EngineResponse> {
-  const { url, token } = await ensureAuth()
   const enginePath = normalizeEnginePath(path)
   const pathnameOnly = enginePath.split('?', 1)[0] ?? enginePath
   const requestId = init.requestId || generateRequestId()
   const method = (init.method ?? 'GET').toUpperCase()
   const headers = new Headers(init.headers ?? {})
-  if (token && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${token}`)
-  }
   if (!headers.has('X-PlumeLens-Request-Id')) {
     headers.set('X-PlumeLens-Request-Id', requestId)
   }
@@ -150,6 +163,8 @@ async function performEngineRequest(
     headers.set('Content-Type', 'application/json')
   }
   const ctrl = new AbortController()
+  // Install the cancellation handle before the first IPC await.
+  cancelEngineRequest(requestId)
   inFlightRequests.set(requestId, ctrl)
   const timeoutMs = init.timeoutMs ?? engineRequestTimeout(enginePath)
   let timedOut = false
@@ -159,6 +174,11 @@ async function performEngineRequest(
   }, timeoutMs)
   const startedAt = performance.now()
   try {
+    const { url, token } = await ensureAuth()
+    ctrl.signal.throwIfAborted()
+    if (token && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${token}`)
+    }
     const fetchStart = benchmarkTraceEnabled ? performance.now() : undefined
     const res = await fetch(`${url}${enginePath}`, {
       method,
@@ -175,10 +195,14 @@ async function performEngineRequest(
     let body = ''
     if (res.ok && mediaType === LIBRARY_SUMMARY_BATCH_MEDIA_TYPE && receiveSummaryLine) {
       if (!res.body) throw new Error('Missing library summary stream')
-      await readSummaryLines(res.body, receiveSummaryLine)
+      await readSummaryLines(res.body, (line) => {
+        ctrl.signal.throwIfAborted()
+        receiveSummaryLine(line)
+      })
     } else {
       body = await res.text()
     }
+    ctrl.signal.throwIfAborted()
     const durationMs = Math.round((performance.now() - startedAt) * 10) / 10
     if (res.status >= 500 || res.status === 401) {
       sendPreloadLog({
@@ -233,7 +257,7 @@ async function performEngineRequest(
     throw err
   } finally {
     clearTimeout(timer)
-    inFlightRequests.delete(requestId)
+    if (inFlightRequests.get(requestId) === ctrl) inFlightRequests.delete(requestId)
   }
 }
 
@@ -311,6 +335,7 @@ function performEngineSseSubscribe(
   void (async () => {
     try {
       const { url, token } = await ensureAuth()
+      if (cancelled) return
       const enginePath = normalizeEnginePath(path)
       const headers = new Headers({ Accept: 'text/event-stream' })
       if (token) headers.set('Authorization', `Bearer ${token}`)
@@ -318,20 +343,21 @@ function performEngineSseSubscribe(
         headers,
         signal: ctrl.signal,
       })
+      if (cancelled) {
+        await res.body?.cancel().catch(() => undefined)
+        return
+      }
       if (res.status === 401) {
         invalidateAuthCache()
       }
       if (!res.ok) {
         await res.body?.cancel().catch(() => undefined)
-        onEvent({ type: 'error', message: `SSE HTTP ${res.status}`, status: res.status })
+        if (!cancelled)
+          onEvent({ type: 'error', message: `SSE HTTP ${res.status}`, status: res.status })
         return
       }
       if (!res.body) {
         onEvent({ type: 'error', message: 'SSE response body is unavailable' })
-        return
-      }
-      if (cancelled) {
-        await res.body.cancel().catch(() => undefined)
         return
       }
       onEvent({ type: 'open' })
@@ -386,12 +412,13 @@ contextBridge.exposeInMainWorld('plumelens', {
   /** 打开 logs 目录 — 用户在 fatal 状态点 banner 或设置页触发,Finder/Explorer 弹窗。 */
   openLogsDir: (): Promise<string> => ipcRenderer.invoke('open-logs-dir'),
   /** 批量上报渲染进程结构化日志（单向非阻塞 IPC）。 */
-  logBatch: (entries: RendererLogInput[]): void => {
+  logBatch: (entries: RendererLogInput[], revision: number): void => {
+    if (logBatchRevision == null || revision !== logBatchRevision) return
     if (!Array.isArray(entries) || entries.length === 0) return
-    ipcRenderer.send('client-log:batch', entries, 'renderer')
+    ipcRenderer.send('client-log:batch', entries, 'renderer', revision)
   },
   /** 查询日志开关、知情同意状态、设备标识与日志体积统计。 */
-  getLoggingStatus: (): Promise<LoggingStatusSnapshot> => ipcRenderer.invoke('logs:get-status'),
+  getLoggingStatus,
   /** 记录首次启动时的日志授权选择并立即生效。 */
   setLoggingConsent: (enabled: boolean): Promise<LoggingStatusSnapshot> =>
     ipcRenderer.invoke('logs:set-consent', enabled),

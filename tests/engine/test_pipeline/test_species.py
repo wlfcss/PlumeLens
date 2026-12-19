@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from threading import Lock
+from unittest.mock import MagicMock
 
 import numpy as np
 import pyarrow as pa
@@ -64,10 +66,48 @@ def test_windows_species_gpu_initialization_exception_retries_on_cpu(monkeypatch
     monkeypatch.setattr(species, "_windows_species_device", lambda _: "cuda")
     monkeypatch.setattr(species, "SpeciesClassifier", constructor)
 
-    assert species.load_species_classifier(
-        deploy_dir=tmp_path, device="auto", top_k=5, min_confidence=0.01
-    ) is classifier
+    assert (
+        species.load_species_classifier(
+            deploy_dir=tmp_path, device="auto", top_k=5, min_confidence=0.01
+        )
+        is classifier
+    )
     assert [call.kwargs["device"] for call in constructor.call_args_list] == ["cuda", "cpu"]
+
+
+@pytest.mark.parametrize("device", ["mps", "cuda"])
+def test_species_batch_limits_preprocessing_and_flushes_on_crossing(monkeypatch, device):
+    clf = object.__new__(species.SpeciesClassifier)
+    clf.device = device
+    clf.image_size = 4
+    clf._infer_count = 1
+    clf._infer_lock = Lock()
+    prepared = []
+    batches = []
+
+    def prepare(crop, size):
+        assert not clf._infer_lock.locked()
+        index = int(crop[0, 0, 0])
+        prepared.append(index)
+        return torch.full((1, 3, size, size), float(index))
+
+    def forward(batch):
+        assert clf._infer_lock.locked()
+        batches.append((len(prepared), len(batch)))
+        return batch[:, :1, 0, 0].numpy(), np.zeros(len(batch), dtype=np.float32)
+
+    flush = MagicMock()
+    monkeypatch.setattr(species, "preprocess_for_dinov3", prepare)
+    monkeypatch.setattr(species, "_MPS_EMPTY_CACHE_INTERVAL", 4)
+    monkeypatch.setattr(getattr(torch, device), "empty_cache", flush)
+    monkeypatch.setattr(clf, "_forward_batch", forward)
+    monkeypatch.setattr(clf, "_decode_predictions", lambda probs, _: [int(probs[0])])
+
+    crops = [np.full((4, 4, 3), index, dtype=np.uint8) for index in range(9)]
+    assert clf.classify_batch(crops, max_batch=2) == [[index] for index in range(9)]
+    assert batches == [(2, 2), (4, 2), (6, 2), (8, 2), (9, 1)]
+    assert clf._infer_count == 10
+    assert flush.call_count == 2
 
 
 class TestExpandBboxToSquare:

@@ -39,12 +39,13 @@ import { formatBytes } from '@/lib/format-bytes'
 import { flushRendererLogs } from '@/lib/logger'
 import { cn } from '@/lib/utils'
 import { useShallow, useUIStore } from '@/stores/ui-store'
-import type { UpdateCheckResult } from '@/env'
+import type { UpdateCheckResult, UserSettings } from '@/env'
 import { useModalDialog } from '@/hooks/use-modal-dialog'
 
 type SettingsTab = 'general' | 'logging' | 'models' | 'about'
 
 interface KeyFieldProps {
+  disabled: boolean
   hideLabel: string
   label: string
   hint: string
@@ -54,6 +55,7 @@ interface KeyFieldProps {
 }
 
 function KeyField({
+  disabled,
   hideLabel,
   label,
   hint,
@@ -83,6 +85,7 @@ function KeyField({
         id={id}
         name={id}
         autoComplete="off"
+        disabled={disabled}
         className="settings-field__input"
         onChange={(e) => onChange(e.target.value)}
         placeholder={hint}
@@ -144,10 +147,9 @@ export function SettingsModal(): ReactElement | null {
   )
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('general')
-  const [amapKey, setAmapKey] = useState('')
   const dialogRef = useModalDialog(open)
-  const [baiduAk, setBaiduAk] = useState('')
-  const [tencentKey, setTencentKey] = useState('')
+  const [settings, setSettings] = useState<UserSettings | null>()
+  const [edits, setEdits] = useState<UserSettings>({})
   const [version, setVersion] = useState('')
   const [modelVersions, setModelVersions] = useState<ModelVersionsResponse | null>(null)
   const [modelError, setModelError] = useState<string | null>(null)
@@ -236,12 +238,15 @@ export function SettingsModal(): ReactElement | null {
     setModelVersions(null)
     setUpdateCheck(null)
 
-    void window.plumelens?.getUserSettings?.().then((s) => {
-      if (cancelled) return
-      setAmapKey(s.amapKey ?? '')
-      setBaiduAk(s.baiduAk ?? '')
-      setTencentKey(s.tencentKey ?? '')
-    })
+    // A slow initial read must not replace a newer save or the user's in-progress edits.
+    void window.plumelens
+      ?.getUserSettings?.()
+      .then((s) => {
+        if (!cancelled) setSettings((current) => current ?? s)
+      })
+      .catch(() => {
+        if (!cancelled) setSettings((current) => current ?? null)
+      })
     void window.plumelens?.getAppVersion?.().then((v) => {
       if (!cancelled) setVersion(v)
     })
@@ -280,15 +285,20 @@ export function SettingsModal(): ReactElement | null {
     }
   }, [clearSavedHintTimer])
 
+  const editKey = (key: keyof UserSettings, value: string) => {
+    setSavedHint(false)
+    setEdits((current) => ({ ...current, [key]: value }))
+  }
+
   const handleSave = useCallback(async () => {
     setSaving(true)
     setSaveError(null)
     try {
-      const result = await window.plumelens?.saveUserSettings?.({
-        amapKey: amapKey.trim(),
-        baiduAk: baiduAk.trim(),
-        tencentKey: tencentKey.trim(),
-      })
+      // An empty string explicitly deletes a key. Omit untouched and unreadable keys.
+      const changes = Object.fromEntries(
+        Object.entries(edits).map(([key, value]) => [key, value.trim()]),
+      )
+      const result = await window.plumelens?.saveUserSettings?.(changes)
       if (result && result.ok === false) {
         if (result.reason === 'safe_storage_unavailable') {
           setSaveError(t('settings.error.safeStorageUnavailable'))
@@ -296,6 +306,10 @@ export function SettingsModal(): ReactElement | null {
           setSaveError(result.message)
         }
         return
+      }
+      if (result?.ok) {
+        setSettings(result.settings)
+        setEdits({})
       }
       const restarted = await window.plumelens?.restartEngine?.()
       if (restarted === false) {
@@ -314,7 +328,7 @@ export function SettingsModal(): ReactElement | null {
     } finally {
       setSaving(false)
     }
-  }, [amapKey, baiduAk, clearSavedHintTimer, t, tencentKey])
+  }, [clearSavedHintTimer, edits, t])
 
   const handleClearHistory = useCallback(async () => {
     setClearingHistory(true)
@@ -345,7 +359,9 @@ export function SettingsModal(): ReactElement | null {
         const status = await window.plumelens.setLoggingEnabled(nextEnabled)
         setLogStatus(status)
         setLogNotice(
-          nextEnabled ? t('settings.logging.enabledFeedback') : t('settings.logging.disabledFeedback'),
+          nextEnabled
+            ? t('settings.logging.enabledFeedback')
+            : t('settings.logging.disabledFeedback'),
         )
       } catch (err) {
         setLogError(err instanceof Error ? err.message : String(err))
@@ -356,23 +372,20 @@ export function SettingsModal(): ReactElement | null {
     [t],
   )
 
-  const handleChangeLogLevel = useCallback(
-    async (nextLevel: 'info' | 'debug') => {
-      if (!window.plumelens?.setLoggingLevel) return
-      setLogBusy(true)
-      setLogError(null)
-      setLogNotice(null)
-      try {
-        const status = await window.plumelens.setLoggingLevel(nextLevel)
-        setLogStatus(status)
-      } catch (err) {
-        setLogError(err instanceof Error ? err.message : String(err))
-      } finally {
-        setLogBusy(false)
-      }
-    },
-    [],
-  )
+  const handleChangeLogLevel = useCallback(async (nextLevel: 'info' | 'debug') => {
+    if (!window.plumelens?.setLoggingLevel) return
+    setLogBusy(true)
+    setLogError(null)
+    setLogNotice(null)
+    try {
+      const status = await window.plumelens.setLoggingLevel(nextLevel)
+      setLogStatus(status)
+    } catch (err) {
+      setLogError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLogBusy(false)
+    }
+  }, [])
 
   const handleExportLogs = useCallback(async () => {
     if (!window.plumelens?.exportDiagnosticsBundle) return
@@ -515,30 +528,38 @@ export function SettingsModal(): ReactElement | null {
               <section className="settings-section settings-section--geocoding">
                 <h3 className="settings-section__title">{t('settings.geocoding.title')}</h3>
                 <p className="settings-section__hint">{t('settings.geocoding.hint')}</p>
+                {settings === null ? (
+                  <p className="settings-panel__error" role="alert">
+                    {t('settings.geocoding.readFailed')}
+                  </p>
+                ) : null}
 
                 <KeyField
+                  disabled={saving}
                   hideLabel={t('settings.geocoding.hideKey')}
                   label={t('settings.geocoding.amapLabel')}
                   hint={t('settings.geocoding.amapHint')}
-                  onChange={setAmapKey}
+                  onChange={(value) => editKey('amapKey', value)}
                   showLabel={t('settings.geocoding.showKey')}
-                  value={amapKey}
+                  value={edits.amapKey ?? settings?.amapKey ?? ''}
                 />
                 <KeyField
+                  disabled={saving}
                   hideLabel={t('settings.geocoding.hideKey')}
                   label={t('settings.geocoding.baiduLabel')}
                   hint={t('settings.geocoding.baiduHint')}
-                  onChange={setBaiduAk}
+                  onChange={(value) => editKey('baiduAk', value)}
                   showLabel={t('settings.geocoding.showKey')}
-                  value={baiduAk}
+                  value={edits.baiduAk ?? settings?.baiduAk ?? ''}
                 />
                 <KeyField
+                  disabled={saving}
                   hideLabel={t('settings.geocoding.hideKey')}
                   label={t('settings.geocoding.tencentLabel')}
                   hint={t('settings.geocoding.tencentHint')}
-                  onChange={setTencentKey}
+                  onChange={(value) => editKey('tencentKey', value)}
                   showLabel={t('settings.geocoding.showKey')}
-                  value={tencentKey}
+                  value={edits.tencentKey ?? settings?.tencentKey ?? ''}
                 />
               </section>
             ) : null}
@@ -623,7 +644,9 @@ export function SettingsModal(): ReactElement | null {
 
                   <div className="settings-log-level-row">
                     <div>
-                      <span className="settings-field__label">{t('settings.logging.levelLabel')}</span>
+                      <span className="settings-field__label">
+                        {t('settings.logging.levelLabel')}
+                      </span>
                       <p className="settings-section__hint settings-section__hint--compact">
                         {t('settings.logging.levelHint')}
                       </p>
@@ -633,7 +656,8 @@ export function SettingsModal(): ReactElement | null {
                         aria-pressed={(logStatus?.level ?? 'info') === 'info'}
                         className={cn(
                           'settings-segmented__btn',
-                          (logStatus?.level ?? 'info') === 'info' && 'settings-segmented__btn--active',
+                          (logStatus?.level ?? 'info') === 'info' &&
+                            'settings-segmented__btn--active',
                         )}
                         disabled={!canUseLogIpc || logBusy || !logStatus?.enabled}
                         onClick={() => void handleChangeLogLevel('info')}

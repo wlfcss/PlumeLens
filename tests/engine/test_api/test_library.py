@@ -112,6 +112,17 @@ async def real_client(tmp_path: Path):
 
 
 class TestImportLibrary:
+    @pytest.mark.parametrize("path", ["", "   ", "invalid\x00path"])
+    async def test_invalid_root_never_resolves_to_working_directory(
+        self, real_client, monkeypatch, path
+    ) -> None:
+        client, tmp = real_client
+        monkeypatch.chdir(tmp)
+        for url in ("/library/import", "/library/missing/relink"):
+            response = await client.post(url, json={"root_path": path})
+            assert response.status_code == 422
+        assert (await client.get("/library")).json() == []
+
     async def test_import_creates_library_and_scans(self, real_client) -> None:
         client, tmp = real_client
         lib_root = tmp / "library1"
@@ -239,6 +250,10 @@ class TestListAndDetail:
 
         libs = (await client.get("/library")).json()
         assert libs[0]["id"] == lib_id
+        # A different file at the old directory path cannot restore the library.
+        lib_root.write_text("regular file", encoding="utf-8")
+        assert (await client.get("/library")).json()[0]["status"] == "path_missing"
+        lib_root.unlink()
         assert libs[0]["status"] == "path_missing"
 
         detail = (await client.get(f"/library/{lib_id}")).json()

@@ -3,7 +3,8 @@
  * 后端已经把 reverse_geocoding 持久化到 photos 表,这些 endpoint 都是 SQL 聚合,
  * 响应快(~10ms)。一级数据启动后立即可用,二/三级按用户钻取按需 fetch。
  */
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient, type QueryFilters } from '@tanstack/react-query'
+import { useEffect, useRef } from 'react'
 
 import { api, type GeoSummary } from '@/lib/api-client'
 
@@ -13,9 +14,11 @@ import { api, type GeoSummary } from '@/lib/api-client'
  * 重新挂载会 reset 轮询。
  */
 export function useGeoSummary() {
-  return useQuery<GeoSummary>({
+  const client = useQueryClient()
+  const summary = useQuery<GeoSummary>({
     queryKey: ['archive', 'geo', 'summary'],
     queryFn: () => api.geoSummary(),
+    networkMode: 'always',
     // 数据未拿到(冷启失败 / 首次请求中) → 持续 5s 轮询直到拿到。
     // backfill 进行中(data.pending > 0) → 继续 5s 轮询。
     // 已完成(data 存在且 pending=0) → 停轮询(false)。
@@ -28,6 +31,33 @@ export function useGeoSummary() {
     },
     staleTime: 0,
   })
+  const previous = useRef<GeoSummary | undefined>(undefined)
+  useEffect(() => {
+    const current = summary.data
+    if (!current || !summary.isFetchedAfterMount) return
+    const before = previous.current
+    previous.current = current
+    // The very first summary can already see a completed backfill while a
+    // parallel map read still holds an older snapshot. Refresh once on arrival
+    // at zero, including a cold start, without refetching the summary itself.
+    if (
+      (current.pending === 0 && before?.pending !== 0) ||
+      (before && before.resolved !== current.resolved)
+    ) {
+      const levels: QueryFilters = {
+        queryKey: ['archive', 'geo'],
+        predicate: (query) => query.queryKey[2] !== 'summary',
+      }
+      // Invalidation alone shares an in-flight first fetch when the cache is empty.
+      // Cancel it before the final refresh so a pre-completion snapshot cannot win.
+      if (current.pending === 0) {
+        void client.cancelQueries(levels).then(() => client.invalidateQueries(levels))
+      } else {
+        void client.invalidateQueries(levels)
+      }
+    }
+  }, [client, summary.data, summary.isFetchedAfterMount])
+  return summary
 }
 
 /**
@@ -40,6 +70,7 @@ export function useGeoProvinces(pending?: number) {
   return useQuery({
     queryKey: ['archive', 'geo', 'provinces'],
     queryFn: () => api.geoProvinces(),
+    networkMode: 'always',
     // backfill 中 10s 拉一次,完成后停轮询(SSE / window focus 触发刷新即可)
     refetchInterval: isBackfilling ? 10_000 : false,
     refetchOnWindowFocus: true,
@@ -51,6 +82,7 @@ export function useGeoCities(province: string | null) {
   return useQuery({
     queryKey: ['archive', 'geo', 'cities', province],
     queryFn: () => api.geoCities(province!),
+    networkMode: 'always',
     enabled: !!province,
     staleTime: 30_000,
   })
@@ -60,6 +92,7 @@ export function useGeoSpots(province: string | null, city: string | null) {
   return useQuery({
     queryKey: ['archive', 'geo', 'spots', province, city],
     queryFn: () => api.geoSpots(province!, city!),
+    networkMode: 'always',
     enabled: !!province && !!city,
     staleTime: 30_000,
   })

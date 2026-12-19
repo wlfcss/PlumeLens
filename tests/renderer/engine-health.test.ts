@@ -28,6 +28,29 @@ function healthManager() {
 }
 
 describe('engine health lifecycle', () => {
+  it('aborts an active health request when stopping', async () => {
+    vi.useFakeTimers()
+    let signal!: AbortSignal
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url, init: RequestInit) => {
+        signal = init.signal!
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason))
+        })
+      }),
+    )
+    const { manager, control } = healthManager()
+    const unhealthy = vi.fn()
+    manager.on('unhealthy', unhealthy)
+    control.startHealthCheck()
+    await vi.advanceTimersByTimeAsync(10_000)
+    await manager.stop()
+    expect(signal.aborted).toBe(true)
+    expect(unhealthy).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('restores the ready event after a transient failure without restarting the engine', async () => {
     vi.useFakeTimers()
     vi.stubGlobal(

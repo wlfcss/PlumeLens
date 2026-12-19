@@ -35,6 +35,7 @@ export interface ScopedRendererLogger {
 const queue: RendererLogInput[] = []
 let flushTimer: ReturnType<typeof setTimeout> | null = null
 let globalHooksInstalled = false
+let logBatchRevision: number | null | undefined
 
 interface DedupeBucket {
   windowStart: number
@@ -42,6 +43,30 @@ interface DedupeBucket {
   suppressed: number
 }
 const dedupeMap = new Map<string, DedupeBucket>()
+
+function discardRendererLogs(): void {
+  if (flushTimer !== null) clearTimeout(flushTimer)
+  flushTimer = null
+  queue.length = 0
+  dedupeMap.clear()
+}
+
+function watchLoggingStatus(): void {
+  const bridge = window.plumelens
+  bridge?.onLoggingStateChanged?.((status) => {
+    // An opt-out or clear can cross a queued flush or the initial status read.
+    if (logBatchRevision !== status.logBatchRevision) discardRendererLogs()
+    logBatchRevision = status.logBatchRevision
+  })
+  void bridge
+    ?.getLoggingStatus?.()
+    .then((status) => {
+      if (logBatchRevision === undefined) logBatchRevision = status.logBatchRevision
+    })
+    .catch(() => {
+      // Stay paused until the next state broadcast.
+    })
+}
 
 function toSerializedError(value: unknown): SerializedError | undefined {
   if (value === undefined || value === null) return undefined
@@ -65,11 +90,11 @@ export function flushRendererLogs(): void {
     clearTimeout(flushTimer)
     flushTimer = null
   }
-  if (queue.length === 0) return
+  if (logBatchRevision == null || queue.length === 0) return
   const batch = queue.splice(0, queue.length)
   if (typeof window !== 'undefined' && typeof window.plumelens?.logBatch === 'function') {
     try {
-      window.plumelens.logBatch(batch)
+      window.plumelens.logBatch(batch, logBatchRevision)
     } catch {
       /* never break UI on logging IPC failure */
     }
@@ -77,6 +102,7 @@ export function flushRendererLogs(): void {
 }
 
 function enqueue(entry: RendererLogInput): void {
+  if (logBatchRevision == null) return
   // Error logs always bypass dedupe so no crash/failure is hidden.
   if (entry.level !== 'error') {
     const key = `${entry.scope}::${entry.event}`
@@ -174,7 +200,8 @@ export function createLogger(scope: string): ScopedRendererLogger {
 function emitLegacy(level: LogLevel, args: LogArg[]): void {
   if (args.length === 0) return
   const first = args[0]
-  const event = typeof first === 'string' ? first : first instanceof Error ? first.message : String(first)
+  const event =
+    typeof first === 'string' ? first : first instanceof Error ? first.message : String(first)
   let errorArg: unknown
   const extra: unknown[] = []
   for (let i = 1; i < args.length; i += 1) {
@@ -189,7 +216,10 @@ function emitLegacy(level: LogLevel, args: LogArg[]): void {
     errorArg = first
   }
   const meta =
-    extra.length === 1 && typeof extra[0] === 'object' && extra[0] !== null && !Array.isArray(extra[0])
+    extra.length === 1 &&
+    typeof extra[0] === 'object' &&
+    extra[0] !== null &&
+    !Array.isArray(extra[0])
       ? (extra[0] as Record<string, unknown>)
       : extra.length > 0
         ? { details: extra.map((item) => (typeof item === 'string' ? item : String(item))) }
@@ -220,6 +250,7 @@ export const logger = {
 export function installGlobalErrorLogging(): void {
   if (globalHooksInstalled || typeof window === 'undefined') return
   globalHooksInstalled = true
+  watchLoggingStatus()
 
   const globalLog = createLogger('window')
 
@@ -246,10 +277,6 @@ export function installGlobalErrorLogging(): void {
 
 /** Test-only helper to reset in-memory dedupe/queue state. */
 export function __resetRendererLoggerForTests(): void {
-  if (flushTimer !== null) {
-    clearTimeout(flushTimer)
-    flushTimer = null
-  }
-  queue.length = 0
-  dedupeMap.clear()
+  discardRendererLogs()
+  logBatchRevision = undefined
 }

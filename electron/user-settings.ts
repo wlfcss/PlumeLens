@@ -1,6 +1,8 @@
 import { app, safeStorage } from 'electron'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import { readFileSync } from 'fs'
 import { join } from 'path'
+import type { UserSettings } from '../shared/ipc'
+import { writeJsonAtomicSync } from './atomic-file'
 import { getScopedLogger } from './logger'
 
 const log = () => getScopedLogger('user-settings')
@@ -15,11 +17,7 @@ const log = () => getScopedLogger('user-settings')
  * encryptStringAsync / decryptStringAsync），并在 shouldReEncrypt=true 时自动重加密。
  */
 
-export interface UserSettings {
-  amapKey?: string
-  baiduAk?: string
-  tencentKey?: string
-}
+export type { UserSettings }
 
 type EncryptedField = { enc: string }
 type SettingsOnDisk = Partial<Record<keyof UserSettings, string | EncryptedField>>
@@ -94,6 +92,9 @@ async function decryptValue(
   }
   try {
     const buf = Buffer.from(value.enc, 'base64')
+    // Buffer.from accepts truncated or non-base64 input. Our writer always
+    // stores canonical base64, so never migrate a silently repaired value.
+    if (buf.toString('base64') !== value.enc) throw new Error('Invalid encrypted field')
     const storage = safeStorage as AsyncSafeStorage
     if (typeof storage.decryptStringAsync === 'function') {
       const decrypted = await storage.decryptStringAsync(buf)
@@ -108,48 +109,69 @@ async function decryptValue(
       shouldReEncrypt: false,
       undecryptable: false,
     }
-  } catch (err) {
-    log().warn('safe_storage_decrypt_failed', undefined, err)
+  } catch {
+    log().warn('safe_storage_decrypt_failed')
     return { shouldReEncrypt: false, undecryptable: true }
   }
 }
 
-function readRawSettingsOnDisk(): SettingsOnDisk {
+function readRawSettingsOnDisk(strict = false): SettingsOnDisk {
   const path = settingsPath()
-  if (!existsSync(path)) return {}
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, 'utf-8'))
-    if (!isPlainObject(parsed)) return {}
+    if (!isPlainObject(parsed)) throw new Error('Invalid settings format')
     const out: SettingsOnDisk = {}
     for (const key of SETTINGS_KEYS) {
       const raw = parsed[key]
       if (typeof raw === 'string' || isEncryptedField(raw)) {
         out[key] = raw
+      } else if (raw !== undefined) {
+        // Never drop a malformed key on the next migration or partial save.
+        throw new Error('Invalid settings field')
       }
     }
     return out
   } catch (err) {
-    log().warn('settings_json_parse_failed', undefined, err)
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    // JSON parse errors can include fragments of the original settings.
+    log().warn('settings_json_read_failed')
+    if (strict) throw new Error('Cannot read existing settings')
     return {}
   }
 }
 
 function writeRawSettingsAtomically(onDisk: SettingsOnDisk): void {
-  const path = settingsPath()
-  try {
-    mkdirSync(app.getPath('userData'), { recursive: true })
-  } catch {
-    /* main.ts::lockdownUserData 已经 mkdir 过,这里是兜底 */
-  }
-  const tmpPath = `${path}.${process.pid}.${Date.now()}.tmp`
-  writeFileSync(tmpPath, JSON.stringify(onDisk, null, 2), { encoding: 'utf-8', mode: 0o600 })
-  renameSync(tmpPath, path)
+  writeJsonAtomicSync(settingsPath(), onDisk)
+}
+
+// A read may migrate old keys and write them back. Keep the whole operation,
+// including asynchronous OS storage calls, ordered with saves.
+let pendingSettings = Promise.resolve()
+function withSettingsLock<T>(operation: () => Promise<T>): Promise<T> {
+  const result = pendingSettings.then(operation)
+  pendingSettings = result.then(
+    () => undefined,
+    () => undefined,
+  )
+  return result
+}
+
+export function readUserSettings({ strict = false } = {}): Promise<UserSettings> {
+  return withSettingsLock(() => readAndMigrateSettings(strict))
+}
+
+export function writeUserSettings(settings: UserSettings): Promise<void> {
+  return withSettingsLock(() => replaceSettings(settings))
+}
+
+export function mergeUserSettings(partial: unknown): Promise<UserSettings> {
+  return withSettingsLock(() => mergeSettings(partial))
 }
 
 /** 读 userData/settings.json,decrypt 出 in-memory plain text。
  *  遇到旧明文或 safeStorage 提示 shouldReEncrypt 时自动重加密写回。 */
-export async function readUserSettings(): Promise<UserSettings> {
-  const parsed = readRawSettingsOnDisk()
+async function readAndMigrateSettings(strict: boolean): Promise<UserSettings> {
+  const parsed = readRawSettingsOnDisk(strict)
   const out: UserSettings = {}
   const preservedRaw: SettingsOnDisk = {}
   let needsRewrite = false
@@ -159,6 +181,7 @@ export async function readUserSettings(): Promise<UserSettings> {
     if (raw === undefined) continue
     const { plain, shouldReEncrypt, undecryptable } = await decryptValue(raw)
     if (undecryptable) {
+      if (strict) throw new Error('Cannot read existing settings')
       preservedRaw[key] = raw
       continue
     }
@@ -186,7 +209,7 @@ export async function readUserSettings(): Promise<UserSettings> {
 }
 
 /** 写盘前对所有 key 做 encrypt,并保证 userData 存在。 */
-export async function writeUserSettings(settings: UserSettings): Promise<void> {
+async function replaceSettings(settings: UserSettings): Promise<void> {
   const onDisk: SettingsOnDisk = {}
   for (const key of SETTINGS_KEYS) {
     const value = settings[key]
@@ -200,11 +223,11 @@ export async function writeUserSettings(settings: UserSettings): Promise<void> {
  * Merge:partial 中传 `''` 视为清掉该 key,`undefined` 视为不动,其他视为更新。
  * 对当前机器暂时无法解密的未改动字段保留原密文，避免误删。
  */
-export async function mergeUserSettings(partial: unknown): Promise<UserSettings> {
+async function mergeSettings(partial: unknown): Promise<UserSettings> {
   if (!isPlainObject(partial)) {
     throw new TypeError('Settings payload must be a plain object')
   }
-  const rawOnDisk = readRawSettingsOnDisk()
+  const rawOnDisk = readRawSettingsOnDisk(true)
   const current: UserSettings = {}
   const preservedRaw: SettingsOnDisk = {}
 

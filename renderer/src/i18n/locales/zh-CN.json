@@ -118,6 +118,7 @@
       "restartFailed": "设置已保存，但引擎重启失败，请手动重启应用使配置生效。"
     },
     "geocoding": {
+      "readFailed": "无法读取已保存的密钥。保存时只会更新您编辑过的字段。",
       "title": "地理信息提供商",
       "hint": "用于把照片 GPS 坐标解析为地名（如「江苏省苏州市姑苏区」）。任填一个即可，未填时退回 OpenStreetMap 在线服务和离线城市数据库。",
       "amapLabel": "高德地图 API Key（Web 服务）",
@@ -554,6 +555,7 @@
     },
     "actions": {
       "label": "照片分档操作",
+      "clearDecision": "清除人工评级",
       "select": "精选",
       "usable": "可用",
       "record": "记录",
@@ -821,6 +823,7 @@
     "pause": "暂停",
     "resume": "继续分析",
     "cancel": "取消分析",
+    "birdSaveError": "保存时的鸟 {{bird}} · {{message}}",
     "savePhotoFailed": "{{file}}：保存失败，未应用本次修改，请重试。"
   },
   "archive": {
@@ -982,6 +985,7 @@
       "ready": "等待导出",
       "running": "正在导出",
       "success": "导出完成",
+      "missing": "部分源文件缺失",
       "error": "导出失败",
       "cancelled": "已取消"
     },
@@ -991,6 +995,7 @@
       "openFailed": "无法打开输出目录，请检查目录是否仍然存在",
       "reset": "新建导出",
       "stats": "已导出 {{exported}} 张，附带 {{companions}} 个同伴文件，写入 {{xmp}} 条 XMP 元数据，失败 {{failed}} 张",
+      "fileStats": "主文件 {{main}} 个，同伴文件 {{companions}} 个，写入 {{xmp}} 条 XMP 元数据，失败 {{failed}} 张",
       "cancelledHint": "已取消，输出目录里保留了取消前已完成的文件"
     },
     "scope": {
@@ -1051,7 +1056,9 @@
     },
     "summary": {
       "label": "导出摘要",
-      "count": "当前范围将导出 {{count}} 张"
+      "count": "当前范围将导出 {{count}} 张",
+      "completed": "已完成 {{completed}} 张",
+      "withMissing": "已完成 {{completed}} 张 · 缺失 {{missing}} 张"
     },
     "cancel": "取消导出",
     "cancelling": "正在取消…",
@@ -1072,6 +1079,7 @@
       "unknown": "导出失败：{{message}}",
       "selectionChanged": "筛选结果已变化，已刷新数量。请核对后重新开始。",
       "sourceChanged": "源照片已变化，请更新文件夹后重试。",
+      "allSourcesMissing": "所有选中照片都缺少源文件或同伴文件。请检查源文件夹后重试。",
       "partialExport": "部分文件导出失败，请查看清单及输出目录后重试。",
       "jobInterrupted": "引擎重启中断了导出。已完成文件保留，请检查输出目录。",
       "snapshotWriteFailed": "无法保存导出任务状态，请检查数据目录空间后重试。",

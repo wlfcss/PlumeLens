@@ -88,7 +88,6 @@ const workspace: WorkspaceSnapshot = {
   ],
   photos,
   species: [],
-  exportTasks: [],
 }
 
 describe('SelectionScreen per-group Top-N control', () => {
@@ -112,9 +111,7 @@ describe('SelectionScreen per-group Top-N control', () => {
       refreshing: false,
       activeFolder: folder,
       activeFolderSummary: summary,
-      activeQuickFilters: ['select', 'usable', 'record'] as Array<
-        'select' | 'usable' | 'record'
-      >,
+      activeQuickFilters: ['select', 'usable', 'record'] as Array<'select' | 'usable' | 'record'>,
       onlyFlying: false,
       maxPerGroup: null as number | null,
       activeSort: 'score' as const,

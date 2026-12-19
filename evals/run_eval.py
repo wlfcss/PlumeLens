@@ -6,32 +6,23 @@ Usage:
 The repository does not ship private photo fixtures. This command is still useful in CI or
 local handoff because it validates that every image in ``evals/dataset`` has a matching
 JSON baseline in ``evals/golden`` and writes a small machine-readable run manifest. A
-future model-scoring runner can consume the same manifest shape.
+future model-scoring runner can consume the same manifest shape. For same-stem
+images, use distinct baselines such as bird.jpg.json and bird.cr3.json.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import sys
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-IMAGE_SUFFIXES = {
-    ".arw",
-    ".cr2",
-    ".cr3",
-    ".dng",
-    ".jpeg",
-    ".jpg",
-    ".nef",
-    ".orf",
-    ".png",
-    ".raf",
-    ".rw2",
-    ".tif",
-    ".tiff",
-}
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from engine.core.path_overlap import path_overlap
+from engine.pipeline.preprocess import SUPPORTED_EXTENSIONS as IMAGE_SUFFIXES
 
 
 def _repo_root() -> Path:
@@ -70,15 +61,30 @@ def build_manifest(
 ) -> dict[str, Any]:
     images = _collect_images(dataset_dir)
     golden = _collect_golden(golden_dir)
-    image_ids = [_relative_id(path, dataset_dir) for path in images]
-    image_id_set = set(image_ids)
+    stems = Counter(_relative_id(path, dataset_dir) for path in images)
+    image_id_set: set[str] = set()
+    for path in images:
+        stem = _relative_id(path, dataset_dir)
+        qualified = path.relative_to(dataset_dir).as_posix()
+        # A shared stem never proves coverage of two distinct inputs. Preserve
+        # unambiguous legacy IDs and accept already-qualified single images.
+        if stems[stem] > 1 or (qualified in golden and stem not in golden):
+            image_id_set.add(qualified)
+        else:
+            image_id_set.add(stem)
     golden_id_set = set(golden)
     missing_golden = sorted(image_id_set - golden_id_set)
     orphan_golden = sorted(golden_id_set - image_id_set)
+    invalid_golden = []
+    for key in sorted(image_id_set & golden_id_set):
+        try:
+            json.loads(golden[key].read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            invalid_golden.append(key)
 
     if not images:
         status = "no_data"
-    elif missing_golden or orphan_golden:
+    elif missing_golden or orphan_golden or invalid_golden or len(image_id_set) != len(images):
         status = "incomplete"
     else:
         status = "ready"
@@ -93,12 +99,14 @@ def build_manifest(
         "metrics": {
             "image_count": len(images),
             "golden_count": len(golden),
-            "matched_count": len(image_id_set & golden_id_set),
+            "matched_count": len(image_id_set & golden_id_set) - len(invalid_golden),
             "missing_golden_count": len(missing_golden),
             "orphan_golden_count": len(orphan_golden),
+            "invalid_golden_count": len(invalid_golden),
         },
         "missing_golden": missing_golden,
         "orphan_golden": orphan_golden,
+        "invalid_golden": invalid_golden,
     }
 
 
@@ -115,16 +123,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit non-zero when the eval dataset is empty or baselines are incomplete.",
     )
     args = parser.parse_args(argv)
+    dataset, golden = args.dataset.resolve(), args.golden.resolve()
+    output = args.output.parent.resolve() / args.output.name if args.output else None
+    if output and any(path_overlap(output.resolve(), folder) for folder in (dataset, golden)):
+        parser.error("Write the run manifest outside the source and baseline directories.")
+    if output and (output.is_symlink() or (output.exists() and output.stat().st_nlink > 1)):
+        parser.error("The run manifest output must not be a linked file.")
 
     manifest = build_manifest(
         pipeline_version=args.pipeline_version,
-        dataset_dir=args.dataset.resolve(),
-        golden_dir=args.golden.resolve(),
+        dataset_dir=dataset,
+        golden_dir=golden,
     )
     payload = json.dumps(manifest, ensure_ascii=False, indent=2)
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(f"{payload}\n", encoding="utf-8")
+    if output:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(f"{payload}\n", encoding="utf-8")
     print(payload)
 
     if args.strict and manifest["status"] != "ready":

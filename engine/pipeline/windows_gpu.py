@@ -71,7 +71,11 @@ def verified_model(path: str) -> bool:
     if not marker.is_file():
         return False
     try:
+        import onnxruntime as ort
+
         report = json.loads(marker.read_text(encoding="utf-8"))
+        if report.get("onnxruntime") != ort.__version__:
+            return False
         model = Path(path)
         item = report["models"].get(model.name)
         if not item or item["sha256"] != sha256(model):

@@ -286,12 +286,12 @@ export function SelectionScreen({
     progressEvent?.desired_state === 'paused' || progressEvent?.desired_state === 'cancelled'
   const isAnalyzing = Boolean(
     analysisStarting ||
-      activeFolder?.status === 'scanning' ||
-      activeFolder?.status === 'hashing' ||
-      (activeFolder?.status === 'analyzing_partial' && !analysisPausedOrCancelled) ||
-      (progressEvent &&
-        progressEvent.pending + progressEvent.processing > 0 &&
-        !analysisPausedOrCancelled),
+    activeFolder?.status === 'scanning' ||
+    activeFolder?.status === 'hashing' ||
+    (activeFolder?.status === 'analyzing_partial' && !analysisPausedOrCancelled) ||
+    (progressEvent &&
+      progressEvent.pending + progressEvent.processing > 0 &&
+      !analysisPausedOrCancelled),
   )
 
   if (!activeFolder) {
@@ -324,6 +324,7 @@ export function SelectionScreen({
       <section className="selection-main selection-scroll" ref={setSelectionScrollNode}>
         <div className="selection-full-header">
           <FolderTopline
+            key={activeFolder.id}
             activeFolder={activeFolder}
             analysisStarting={analysisStarting}
             onOpenExport={onOpenExport}
@@ -691,9 +692,9 @@ function SelectionCompactHeader({
   const paused = progressEvent?.desired_state === 'paused'
   const running = Boolean(
     progressEvent &&
-      progressEvent.pending + progressEvent.processing > 0 &&
-      progressEvent.desired_state !== 'paused' &&
-      progressEvent.desired_state !== 'cancelled',
+    progressEvent.pending + progressEvent.processing > 0 &&
+    progressEvent.desired_state !== 'paused' &&
+    progressEvent.desired_state !== 'cancelled',
   )
   const ratio = hasProgress
     ? Math.min(1, progressEvent.completed / Math.max(progressEvent.total, 1))
@@ -961,9 +962,9 @@ function FolderTopline({
   const paused = progressEvent?.desired_state === 'paused'
   const running = Boolean(
     progressEvent &&
-      progressEvent.pending + progressEvent.processing > 0 &&
-      progressEvent.desired_state !== 'paused' &&
-      progressEvent.desired_state !== 'cancelled',
+    progressEvent.pending + progressEvent.processing > 0 &&
+    progressEvent.desired_state !== 'paused' &&
+    progressEvent.desired_state !== 'cancelled',
   )
   const hasProgress = progressEvent !== null && progressEvent.total > 0
   const ratio = hasProgress
@@ -1298,11 +1299,7 @@ function SelectionControls({
           <Feather className="h-3.5 w-3.5" />
           {t('selection.featureFilters.onlyFlying')}
         </button>
-        <PerGroupLimitControl
-          maxPerGroup={maxPerGroup}
-          setMaxPerGroup={setMaxPerGroup}
-          t={t}
-        />
+        <PerGroupLimitControl maxPerGroup={maxPerGroup} setMaxPerGroup={setMaxPerGroup} t={t} />
         <SpeciesFilter {...speciesFilterProps} />
       </div>
       <div className="control-row">

@@ -86,7 +86,12 @@ function row(id: string, full: boolean, revision = 1, review = `${id}-${revision
     manual_species: false,
     exif: {
       ExposureTime: 0.001,
-      GPSInfo: { GPSLatitude: [30, 0, 0], GPSLongitude: [120, 0, 0] },
+      GPSInfo: {
+        GPSLatitude: [30, 0, 0],
+        GPSLatitudeRef: 'N',
+        GPSLongitude: [120, 0, 0],
+        GPSLongitudeRef: 'E',
+      },
       ...(full && { Model: `Camera ${id}`, af_point: { x: 400, y: 300 } }),
     },
     best_detection: detection(0, full),
@@ -123,7 +128,7 @@ afterEach(() => {
   })
 })
 
-it('keeps the original navigation usable while hydrating only the visibly selected photo', async () => {
+function setupModal() {
   vi.stubGlobal(
     'ResizeObserver',
     class {
@@ -146,6 +151,10 @@ it('keeps the original navigation usable while hydrating only the visibly select
       },
     },
   })
+}
+
+it('keeps the original navigation usable while hydrating only the visibly selected photo', async () => {
+  setupModal()
   const first = deferred<PhotoReviewResponse>()
   const second = deferred<PhotoReviewResponse>()
   const requests = vi
@@ -200,7 +209,283 @@ it('keeps the original navigation usable while hydrating only the visibly select
     1,
     expect.objectContaining({ canonical_sci: 'Aix galericulata' }),
     { x1: 280, y1: 180, x2: 580, y2: 420 },
+    1,
+    [expect.objectContaining({ x1: 250 }), expect.objectContaining({ x1: 280 })],
+    'second-1',
   )
+})
+
+it('edits the chosen detection in B without moving the active bird in A', async () => {
+  setupModal()
+  const { Wrapper } = wrapper()
+  const photos = [summary('first'), summary('second')]
+  const edit = vi.fn()
+  const grade = vi.fn()
+  vi.spyOn(api, 'photoReview').mockImplementation(async (id) => ({
+    library_id: libraryId,
+    photo: row(id, true),
+  }))
+  render(
+    <ReviewModal
+      detail={{ photo: photos[0], group: null }}
+      photos={photos}
+      groupPhotos={photos}
+      onClose={() => {}}
+      onSelectPhoto={() => {}}
+      onSetDecision={grade}
+      onSetSpeciesOverride={edit}
+      onThumbnailLoadStatus={() => {}}
+      t={t}
+    />,
+    { wrapper: Wrapper },
+  )
+  await screen.findByText('Camera first')
+  fireEvent.keyDown(window, { key: 'c' })
+  fireEvent.keyDown(window, { key: 'b' })
+  await screen.findByText('Camera second')
+  const secondBird = () =>
+    screen.getByRole('button', { name: `${t('selection.speciesEditor.bird')} 2` })
+  fireEvent.click(secondBird())
+  expect(document.querySelector('[data-compare-pane="b"] .detect-box')).toHaveStyle({ left: '35%' })
+  expect(document.querySelector('[data-compare-pane="a"] .detect-box')).toHaveStyle({
+    left: '31.25%',
+  })
+  fireEvent.click(screen.getByRole('button', { name: /Egretta garzetta|Pica serica/ }))
+  fireEvent.click(screen.getByRole('button', { name: /Aix galericulata/ }))
+  expect(edit).toHaveBeenCalledWith(
+    'second',
+    1,
+    expect.objectContaining({ canonical_sci: 'Aix galericulata' }),
+    { x1: 280, y1: 180, x2: 580, y2: 420 },
+    1,
+    [expect.objectContaining({ x1: 250 }), expect.objectContaining({ x1: 280 })],
+    'second-1',
+  )
+  fireEvent.keyDown(window, { key: 'a' })
+  expect(secondBird()).toHaveAttribute('aria-pressed', 'false')
+  fireEvent.keyDown(window, { key: 'b' })
+  await screen.findByText('Camera second')
+  expect(secondBird()).toHaveAttribute('aria-pressed', 'true')
+  fireEvent.keyDown(window, { key: '4', isComposing: true })
+  fireEvent.keyDown(window, { key: '1', keyCode: 229 })
+  expect(grade).not.toHaveBeenCalled()
+  fireEvent.keyDown(window, { key: '2' })
+  expect(grade).toHaveBeenCalledWith('second', 'usable')
+})
+
+it.each(['a', 'b'])('follows the chosen box through reanalysis in pane %s', async (pane) => {
+  setupModal()
+  const { Wrapper, client } = wrapper()
+  let photos = [summary('first'), summary('second')]
+  const edit = vi.fn()
+  const id = pane === 'a' ? 'first' : 'second'
+  const full = row(id, true)
+  vi.spyOn(api, 'photoReview').mockImplementation(async (photoId) => ({
+    library_id: libraryId,
+    photo: row(photoId, true),
+  }))
+  const modal = () => (
+    <ReviewModal
+      detail={{ photo: photos[0], group: null }}
+      photos={photos}
+      groupPhotos={photos}
+      saveFeedback={{
+        photoId: id,
+        requestId: 1,
+        birdIndex: 1,
+        inputRevision: 1,
+        boxKey: '280,180,580,420',
+        status: 'saved',
+      }}
+      onClose={() => {}}
+      onSelectPhoto={() => {}}
+      onSetDecision={() => {}}
+      onSetSpeciesOverride={edit}
+      onThumbnailLoadStatus={() => {}}
+      t={t}
+    />
+  )
+  const view = render(modal(), { wrapper: Wrapper })
+  await screen.findByText('Camera first')
+  fireEvent.keyDown(window, { key: 'c' })
+  if (pane === 'b') fireEvent.keyDown(window, { key: 'b' })
+  await screen.findByText(`Camera ${id}`)
+  const bird = (number: number) =>
+    screen.getByRole('button', { name: `${t('selection.speciesEditor.bird')} ${number}` })
+  fireEvent.click(bird(2))
+
+  function refresh(revision: string) {
+    full.review_revision = revision
+    photos = photos.map((item) =>
+      item.id === id ? buildPhotoRecordFromRow(full, libraryId, groupId, t) : item,
+    )
+    client.setQueryData([...PHOTO_REVIEW_KEY(id), libraryId, 1, revision], structuredClone(full))
+    view.rerender(modal())
+  }
+  const [best, chosen] = full.detections!
+  full.decision = 'usable'
+  chosen.species = '鸳鸯'
+  refresh('manual')
+  expect(bird(2)).toHaveAttribute('aria-pressed', 'true')
+  full.detections = [
+    { ...chosen, index: 0 },
+    { ...best, index: 1 },
+  ]
+  full.best_detection = full.detections[1]
+  refresh('reordered')
+  expect(screen.getByText(t('selection.saved'))).toBeVisible()
+  expect(bird(1)).toHaveAttribute('aria-pressed', 'true')
+  fireEvent.click(view.container.querySelector('.species-editor__current--toggle')!)
+  fireEvent.click(screen.getByRole('button', { name: /Aix galericulata/ }))
+  expect(edit).toHaveBeenCalledWith(
+    id,
+    0,
+    expect.anything(),
+    { x1: 280, y1: 180, x2: 580, y2: 420 },
+    1,
+    [expect.objectContaining({ x1: 280 }), expect.objectContaining({ x1: 250 })],
+    'reordered',
+  )
+
+  full.detections[0].bbox = { ...chosen.bbox, x1: 0, x2: 100 }
+  refresh('missing')
+  expect(screen.queryByText(t('selection.saved'))).toBeNull()
+  expect(bird(2)).toHaveAttribute('aria-pressed', 'true')
+
+  full.detections[0].bbox = chosen.bbox
+  full.detections[1].bbox = chosen.bbox
+  refresh('ambiguous')
+  expect(bird(2)).toHaveAttribute('aria-pressed', 'true')
+})
+
+it('clears a boxless second bird only within its review snapshot and keeps errors visible', () => {
+  setupModal()
+  const { Wrapper, client } = wrapper()
+  const edit = vi.fn()
+  const full = row('legacy', true, 7)
+  const placeholder = { x1: 0, y1: 0, x2: 0, y2: 0 }
+  Object.assign(full.detections![1], {
+    bbox: { ...placeholder, confidence: 0 },
+    species_source: 'manual',
+    manual_species: true,
+  })
+  const failure = {
+    photoId: full.id,
+    requestId: 1,
+    birdIndex: 1,
+    boxKey: null,
+    inputRevision: 7,
+    snapshot: 'initial',
+    status: 'error' as const,
+    message: 'Could not clear species',
+  }
+  const modal = (revision: string, failed = false) => {
+    const photo = summary(full.id, 7, revision)
+    client.setQueryData([...PHOTO_REVIEW_KEY(full.id), libraryId, 7, revision], {
+      ...full,
+      review_revision: revision,
+    })
+    return (
+      <ReviewModal
+        detail={{ photo, group: null }}
+        photos={[photo]}
+        groupPhotos={[photo]}
+        speciesFailures={failed ? [failure] : []}
+        saveFeedback={{ ...failure, status: 'saved' }}
+        onClose={() => {}}
+        onSelectPhoto={() => {}}
+        onSetDecision={() => {}}
+        onSetSpeciesOverride={edit}
+        onThumbnailLoadStatus={() => {}}
+        t={t}
+      />
+    )
+  }
+  const view = render(modal('initial'), { wrapper: Wrapper })
+  const bird = (number: number) =>
+    screen.getByRole('button', { name: `${t('selection.speciesEditor.bird')} ${number}` })
+  fireEvent.click(bird(2))
+  expect(bird(2)).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.getByText(t('selection.saved'))).toBeVisible()
+  expect(view.container.querySelector('.detect-box')).toBeNull()
+  fireEvent.click(view.container.querySelector('.species-editor__current--toggle')!)
+  expect(screen.getByRole('button', { name: /Aix galericulata/ })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: t('selection.speciesEditor.clear') }))
+  expect(edit).toHaveBeenCalledWith(
+    full.id,
+    1,
+    null,
+    placeholder,
+    7,
+    [expect.objectContaining({ x1: 250 }), placeholder],
+    'initial',
+  )
+
+  fireEvent.click(bird(1))
+  expect(screen.queryByText(t('selection.saved'))).toBeNull()
+  view.rerender(modal('initial', true))
+  expect(screen.getByRole('alert')).toHaveTextContent(
+    t('selection.birdSaveError', { bird: 2, message: failure.message }),
+  )
+  fireEvent.click(bird(2))
+  view.rerender(modal('initial', true))
+  expect(bird(2)).toHaveAttribute('aria-pressed', 'true')
+  view.rerender(modal('reanalyzed', true))
+  expect(bird(1)).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.getByRole('alert')).toHaveTextContent(failure.message)
+  view.rerender(modal('reanalyzed'))
+  fireEvent.click(bird(2))
+  expect(screen.queryByText(t('selection.saved'))).toBeNull()
+  view.rerender(modal('initial'))
+  expect(bird(1)).toHaveAttribute('aria-pressed', 'true')
+})
+
+it('does not display the main species or pose for an unidentified second bird', async () => {
+  setupModal()
+  const { Wrapper } = wrapper()
+  const photo = summary('first')
+  const full = row('first', true)
+  Object.assign(full.detections![1], {
+    species: null,
+    species_latin: null,
+    species_candidates: [],
+    species_source: 'none',
+    pose: null,
+  })
+  vi.spyOn(api, 'photoReview').mockResolvedValue({ library_id: libraryId, photo: full })
+  const view = render(
+    <ReviewModal
+      detail={{ photo, group: null }}
+      photos={[photo]}
+      groupPhotos={[photo]}
+      saveFeedback={{ photoId: photo.id, requestId: 1, birdIndex: 0, status: 'saved' }}
+      onClose={() => {}}
+      onSelectPhoto={() => {}}
+      onSetDecision={() => {}}
+      onSetSpeciesOverride={() => {}}
+      onThumbnailLoadStatus={() => {}}
+      t={t}
+    />,
+    { wrapper: Wrapper },
+  )
+  await screen.findByText('Camera first')
+  expect(view.container.querySelector('.score-header__species')).toHaveTextContent('喜鹊')
+  expect(view.container.querySelector('.tag-cluster')).not.toBeNull()
+  expect(screen.getByText(t('selection.saved'))).toBeVisible()
+  fireEvent.click(screen.getByRole('checkbox', { name: t('selection.review.togglePose') }))
+  fireEvent.click(screen.getByRole('button', { name: `${t('selection.speciesEditor.bird')} 2` }))
+  expect(view.container.querySelector('.score-header__species')).toHaveTextContent(
+    t('selection.photo.unidentified'),
+  )
+  expect(view.container.querySelector('.score-header__species')).not.toHaveTextContent(
+    'Pica serica',
+  )
+  expect(view.container.querySelector('.tag-cluster')).toBeNull()
+  expect(view.container.querySelector('.pose-point')).toBeNull()
+  expect(view.container.querySelector('.review-pose-chips--missing')).toHaveTextContent(
+    t('selection.review.posture.noResult'),
+  )
+  expect(screen.queryByText(t('selection.saved'))).toBeNull()
 })
 
 it('allows retry after a failed request and replaces the same id when input revision advances', async () => {

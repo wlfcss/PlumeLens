@@ -9,11 +9,7 @@
  */
 
 import { homedir } from 'os'
-import {
-  CLIENT_LOG_LIMITS,
-  type ClientLogEntry,
-  type SerializedError,
-} from '../shared/client-log'
+import { CLIENT_LOG_LIMITS, type ClientLogEntry, type SerializedError } from '../shared/client-log'
 import { anonymizeFileName } from './device-id'
 
 export interface RedactorOptions {
@@ -23,13 +19,18 @@ export interface RedactorOptions {
 }
 
 const SENSITIVE_KEY_PATTERN =
-  /(?:^|[_-])(token|key|ak|secret|authorization|password|passwd|cookie|credential)(?:$|[_-])|^(amapKey|baiduAk|tencentKey|apiToken|authToken)$/i
+  /(?:^|[_-])(token|key|ak|secret|authorization|password|passwd|cookie|credential)(?:$|[_-])|^(amapKey|baiduAk|tencentKey|apiKey|apiToken|authToken)$/i
+
+const LOCATION_KEY_RE =
+  /^(?:gps(?:[_-]?(?:coordinates|location|lat(?:itude)?|lon(?:gitude)?|lng))?|location|coordinates|lat(?:itude)?|lon(?:gitude)?|lng)$/i
+const PATH_KEY_RE =
+  /^(?:root[_-]?path|userData|thumbnailsRoot|speciesArtworkRoot|logsDir|mountPoint|folder[_-]?path|directory|folder)$/i
 
 const PHOTO_EXT_PATTERN =
   '(?:cr2|cr3|nef|nrw|arw|srf|sr2|orf|rw2|pef|dng|raf|srw|3fr|iiq|jpg|jpeg|png|webp|tif|tiff|heic|heif|avif)'
 
 const PATH_PREFIX_PATTERN =
-  '(?:[A-Za-z]:(?:\\\\\\\\|\\\\|/)|/(?:Users|home|Volumes|mnt|media|private|var|tmp)/)'
+  '(?:(?<![A-Za-z0-9])[A-Za-z]:(?:\\\\\\\\|\\\\|/)|/(?:Users|home|Volumes|mnt|media|private|var|tmp)/)'
 const PATH_SEG_PATTERN = `[^/\\\\\\s"'\\])}>,;]+(?: [^/\\\\\\s"'\\])}>,;]+){0,2}`
 
 // Matches quoted absolute POSIX/Windows paths (including spaces and JSON-escaped `\\`) ending in a photo ext.
@@ -48,12 +49,27 @@ const PHOTO_PATH_RE = new RegExp(
 const GENERIC_USER_HOME_RE =
   /(?:\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+|[A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)[^\\/\s"'`]+)/g
 
+const QUOTED_PHOTO_NAME_RE = new RegExp(
+  `(["'])([^/"'\\\\\\r\\n]+?\\.${PHOTO_EXT_PATTERN})(?=\\1)`,
+  'gi',
+)
+const BARE_PHOTO_NAME_RE = new RegExp(
+  `(^|[\\s=:,([])([^/"'\\\\\\s:=,()\\[\\]]+\\.${PHOTO_EXT_PATTERN})\\b`,
+  'gi',
+)
+const LOCAL_PATH_RE = new RegExp(`(?:${PATH_PREFIX_PATTERN}|~/)[^"'\\r\\n\\t<>|,;]+`, 'gi')
+const JSON_LOCATION_RE =
+  /("(?:gps|(?:gps[_-]?)?(?:coordinates|location|lat(?:itude)?|lon(?:gitude)?|lng))"\s*:\s*)(?:"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|\[[\d.,e+\-\s]*\])/gi
+const LOCATION_PAIR_RE =
+  /\b((?:gps[_-]?)?(?:coordinates|location|lat(?:itude)?|lon(?:gitude)?|lng)\s*[=:]\s*)-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)?/gi
+
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/-]{8,}/gi
-const QUERY_SECRET_RE = /([?&](?:token|key|ak|api_key|apikey|secret|access_token)=)([^&\s"'`]+)/gi
+const QUERY_SECRET_RE =
+  /([?&](?:token|key|ak|api_key|apikey|secret|access_token|location|coordinates|lat|lng|lon|latitude|longitude)=)([^&\s"'`]+)/gi
 const ENV_SECRET_RE =
   /\b(PLUMELENS_(?:API_TOKEN|AMAP_KEY|BAIDU_AK|TENCENT_KEY)\s*[=:]\s*)([^\s"'`,;]+)/gi
 const JSON_SECRET_RE =
-  /("(?:authorization|api_?token|auth_?token|amap_?key|baidu_?ak|tencent_?key|secret|password)"\s*:\s*")([^"]+)(")/gi
+  /("(?:authorization|token|api_?key|api_?token|auth_?token|amap_?key|baidu_?ak|tencent_?key|secret|password|root_?path|folder_?path|mountPoint|userData|thumbnailsRoot|speciesArtworkRoot|logsDir)"\s*:\s*")((?:[^"\\]|\\.)+)(")/gi
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -83,13 +99,26 @@ export function redactText(input: string, options: RedactorOptions = {}): string
     .replace(QUERY_SECRET_RE, '$1[REDACTED]')
     .replace(ENV_SECRET_RE, '$1[REDACTED]')
     .replace(JSON_SECRET_RE, '$1[REDACTED]$3')
+    .replace(JSON_LOCATION_RE, '$1"[REDACTED]"')
+    .replace(LOCATION_PAIR_RE, '$1[REDACTED]')
 
   // Replace photo file paths with deterministic anonymized filename before generic home replacement.
   out = out.replace(
     PHOTO_PATH_QUOTED_RE,
-    (_full, quote: string, pathPart: string) => `${quote}<photo>/${anonymizeFileName(pathPart, deviceId)}`,
+    (_full, quote: string, pathPart: string) =>
+      `${quote}<photo>/${anonymizeFileName(pathPart, deviceId)}`,
   )
   out = out.replace(PHOTO_PATH_RE, (matched) => `<photo>/${anonymizeFileName(matched, deviceId)}`)
+
+  out = out.replace(QUOTED_PHOTO_NAME_RE, (full, quote: string, name: string) => {
+    if (/^f_[0-9a-f]{12}\./i.test(name)) return full
+    return `${quote}${anonymizeFileName(name, deviceId)}`
+  })
+  out = out.replace(BARE_PHOTO_NAME_RE, (full, prefix: string, name: string) => {
+    if (/^f_[0-9a-f]{12}\./i.test(name)) return full
+    return `${prefix}${anonymizeFileName(name, deviceId)}`
+  })
+  out = out.replace(LOCAL_PATH_RE, '<path>')
 
   if (home && home.length > 1) {
     const homeJsonEscaped = home.replace(/\\/g, '\\\\')
@@ -140,8 +169,10 @@ function sanitizeValue(
       CLIENT_LOG_LIMITS.maxMetaKeys,
     )
     for (const [key, rawVal] of entries) {
-      if (SENSITIVE_KEY_PATTERN.test(key)) {
+      if (SENSITIVE_KEY_PATTERN.test(key) || LOCATION_KEY_RE.test(key) || PATH_KEY_RE.test(key)) {
         out[key] = '[REDACTED]'
+      } else if (typeof rawVal === 'string' && /^file[_-]?name$/i.test(key)) {
+        out[key] = anonymizeFileName(rawVal, options.deviceId || 'pl-anonymous')
       } else {
         out[key] = sanitizeValue(rawVal, options, depth + 1, seen)
       }
@@ -156,7 +187,10 @@ export function serializeError(err: unknown, options: RedactorOptions = {}): Ser
     const maybeCode = (err as Error & { code?: unknown }).code
     return {
       name: truncateString(err.name || 'Error', 120),
-      message: truncateString(redactText(err.message || '', options), CLIENT_LOG_LIMITS.maxStringLength),
+      message: truncateString(
+        redactText(err.message || '', options),
+        CLIENT_LOG_LIMITS.maxStringLength,
+      ),
       ...(err.stack
         ? {
             stack: truncateString(redactText(err.stack, options), CLIENT_LOG_LIMITS.maxStackLength),
@@ -217,7 +251,7 @@ export function sanitizeLogEntry(
     deviceId: entry.deviceId,
     sessionId: entry.sessionId,
     process: entry.process,
-    scope: truncateString(entry.scope || 'app', 64),
+    scope: truncateString(redactText(entry.scope || 'app', options), 64),
     category: entry.category,
     event: truncateString(
       redactText(entry.event || '', options).replace(/[\r\n]+/g, ' '),

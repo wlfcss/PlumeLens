@@ -12,13 +12,11 @@ from pydantic import TypeAdapter
 
 from engine.api.schemas.library import PhotoSummary
 from engine.core.budgets import SUMMARY_ROWS_PER_CHUNK
-from engine.core.database import Database
 from engine.services.decisions import SpeciesOverrideRecord
 from engine.services.library_projection import (
     project_summary_scenes,
     projection_revision_from_rows,
     projection_revision_row,
-    read_library_projection_inputs,
 )
 from engine.services.selection import (
     SelectionPhoto,
@@ -100,9 +98,11 @@ def prepare_summary_rows(
                 if compact
                 else _PHOTO_SUMMARY.dump_json(photo)
             )
-            fingerprints[index] = projection_revision_row(photo)
             if include_selection:
                 selected[index] = selection_photo_for_snapshot(photo, previous_by_id)
+                fingerprints[index] = selected[index].revision_row
+            else:
+                fingerprints[index] = projection_revision_row(photo)
         # Drop this scene batch before building the next Pydantic object graph.
         photo = None
         del photos
@@ -117,15 +117,15 @@ def prepare_summary_rows(
 
 
 async def prepare_library_summary(
-    db: Database,
     library_id: str,
+    rows: list[Row],
+    overrides: dict[str, list[SpeciesOverrideRecord]],
     include_selection: bool,
     previous: SelectionProjection | None,
     *,
     root_path: str = "",
     compact: bool = True,
 ) -> PreparedLibrarySummary:
-    rows, _, overrides = await read_library_projection_inputs(db, library_id)
     return await asyncio.to_thread(
         prepare_summary_rows,
         library_id,

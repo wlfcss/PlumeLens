@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from engine.services.decisions import (
     get_decision,
     list_decisions,
     list_species_overrides,
+    match_species_override_indices,
     set_decision,
     set_decisions_batch,
     set_species_override,
@@ -140,7 +142,64 @@ class TestCascadeDelete:
         assert row["c"] == 0
 
 
+def test_match_maximizes_valid_pairs_before_total_iou():
+    detections = {0: (0, 0, 100, 80), 1: (55, 0, 155, 80)}
+    saved = {0: (30, 0, 130, 80), 1: (90, 0, 190, 80)}
+    assert match_species_override_indices(detections, saved) == {0: 0, 1: 1}
+    # Both valid edges together score less than the single near-perfect overlap.
+    detections = {0: (0, 0, 100, 80), 1: (50, 0, 150, 80)}
+    saved = {0: (49, 0, 149, 80), 1: (100, 0, 200, 80)}
+    assert match_species_override_indices(detections, saved) == {0: 0, 1: 1}
+
+
+def test_exact_reviewed_box_cannot_be_displaced_by_two_approximate_matches():
+    detections = {0: (0, 0, 100, 80), 1: (50, 0, 150, 80)}
+    saved = {0: (50, 0, 150, 80), 1: (100, 0, 200, 80)}
+    assert match_species_override_indices(detections, saved) == {1: 0}
+
+
+def test_match_maximizes_total_iou_before_same_index():
+    detections = {0: (0, 0, 100, 80), 1: (30, 0, 130, 80)}
+    saved = {0: (50, 0, 150, 80), 1: (20, 0, 120, 80)}
+    assert match_species_override_indices(detections, saved) == {0: 1, 1: 0}
+    tied = {1: (0, 0, 100, 80), 0: (0, 0, 100, 80)}
+    assert match_species_override_indices(detections, tied) == {0: 0, 1: 1}
+
+
 class TestSpeciesOverrides:
+    async def test_list_observes_only_own_uncommitted_overrides(self, db_with_photos):
+        db = db_with_photos
+        async with db.transaction():
+            await set_species_override(
+                db,
+                "photo-1",
+                0,
+                {"canonical_sci": "Sp.A", "canonical_zh": None, "canonical_en": None},
+            )
+            assert "photo-1" in await list_species_overrides(db, "lib-1")
+            assert await asyncio.create_task(list_species_overrides(db, "lib-1")) == {}
+        assert "photo-1" in await list_species_overrides(db, "lib-1")
+
+    async def test_legacy_clear_does_not_delete_previous_revision(self, db_with_photos):
+        db = db_with_photos
+        await set_species_override(
+            db,
+            "photo-1",
+            0,
+            {"canonical_sci": "Sp.A", "canonical_zh": None, "canonical_en": None},
+        )
+        async with db.transaction() as conn:
+            await conn.execute("UPDATE photos SET input_revision=1 WHERE id='photo-1'")
+        await set_species_override(db, "photo-1", 0, None)
+        assert await list_species_overrides(db, "lib-1") == {}
+        async with (
+            db.read_snapshot() as conn,
+            conn.execute(
+                "SELECT canonical_sci FROM photo_species_overrides WHERE input_revision=0"
+            ) as cur,
+        ):
+            assert [row[0] for row in await cur.fetchall()] == ["Sp.A"]
+
     async def test_set_list_and_clear_species_override(
         self,
         db_with_photos: Database,

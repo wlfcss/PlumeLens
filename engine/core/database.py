@@ -12,8 +12,20 @@ import structlog
 
 logger = structlog.stdlib.get_logger()
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 _READ_POOL_SIZE = 4
+
+# A hidden label can compete for a cleared slot in more than one detection layout.
+_CREATE_OVERRIDE_EXCLUSIONS = """
+    CREATE TABLE IF NOT EXISTS photo_species_override_exclusions (
+        photo_id TEXT NOT NULL,
+        bird_index INTEGER NOT NULL,
+        detection_layout TEXT NOT NULL,
+        PRIMARY KEY (photo_id, bird_index, detection_layout),
+        FOREIGN KEY (photo_id, bird_index)
+            REFERENCES photo_species_overrides(photo_id, bird_index) ON DELETE CASCADE
+    );
+"""
 
 # SQL 放在模块常量里便于审阅与测试
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -168,6 +180,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS ix_species_overrides_photo
         ON photo_species_overrides(photo_id);
     """,
+    _CREATE_OVERRIDE_EXCLUSIONS,
 )
 
 
@@ -195,6 +208,8 @@ class Database:
         self._read_pool: list[aiosqlite.Connection] = []
         self._read_queue: asyncio.LifoQueue[aiosqlite.Connection] | None = None
         self._write_lock = asyncio.Lock()
+        # Serializes export registration with deletion, never the photo copies.
+        self.export_registration_lock = asyncio.Lock()
         self._transaction_owner: asyncio.Task[object] | None = None
         self._read_owners: dict[asyncio.Task[object], aiosqlite.Connection] = {}
         self._savepoint_counter = 0
@@ -354,6 +369,11 @@ class Database:
             async with self._conn.execute("PRAGMA user_version;") as cur:
                 row = await cur.fetchone()
             prior_version = int(row[0]) if row else 0
+            if prior_version > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Database schema {prior_version} is newer than supported schema "
+                    f"{SCHEMA_VERSION}. Open this library with an updated app."
+                )
 
             for stmt in _SCHEMA_STATEMENTS:
                 await self._conn.execute(stmt)
@@ -601,6 +621,35 @@ class Database:
                 from_version=prior_version,
                 added="performance_indexes_v14",
             )
+        if prior_version < 15:
+            # Reuse only provenance already recorded for this revision. Never
+            # attribute today's file on disk to an older, unverified scan.
+            async with self._conn.execute("PRAGMA table_info(photos)") as cur:
+                columns = {row[1] for row in await cur.fetchall()}
+            if "scan_fingerprint" not in columns:
+                await self._conn.execute("ALTER TABLE photos ADD COLUMN scan_fingerprint TEXT")
+            await self._conn.execute(
+                "UPDATE photos SET scan_fingerprint=ar.source_fingerprint "
+                "FROM analysis_results AS ar WHERE ar.photo_id=photos.id AND ar.is_active=1 "
+                "AND ar.input_revision=photos.input_revision AND ar.input_hash IS photos.file_hash "
+                "AND ar.source_fingerprint IS NOT NULL AND photos.scan_fingerprint IS NULL"
+            )
+        if prior_version == 15:
+            # Early v15 builds keyed exclusions by photo and bird only.
+            async with self._conn.execute(
+                "PRAGMA table_info(photo_species_override_exclusions)"
+            ) as cur:
+                primary_key = {row["name"] for row in await cur.fetchall() if row["pk"]}
+            if primary_key == {"photo_id", "bird_index"}:
+                await self._conn.execute(
+                    "ALTER TABLE photo_species_override_exclusions RENAME TO old_exclusions"
+                )
+                await self._conn.execute(_CREATE_OVERRIDE_EXCLUSIONS)
+                await self._conn.execute(
+                    "INSERT INTO photo_species_override_exclusions "
+                    "SELECT photo_id, bird_index, detection_layout FROM old_exclusions"
+                )
+                await self._conn.execute("DROP TABLE old_exclusions")
 
     async def get_schema_version(self) -> int:
         """Return the PRAGMA user_version as stored in this database."""

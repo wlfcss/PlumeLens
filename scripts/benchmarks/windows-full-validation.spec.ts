@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
-import { spawn } from 'node:child_process'
+import { startMonitor } from './windows-monitor.js'
 import { join } from 'node:path'
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import {
   launchApp,
   makeTmpDataDir,
@@ -24,8 +24,9 @@ test('Windows: cold start, real photo analysis, export, clean exit and history r
       (!process.env.PLUMELENS_TEST_LIBRARY_ID && !existsSync(fixtureDir)),
     'Requires Windows photo fixtures or an existing validation library',
   )
+  mkdirSync(join(REPO_ROOT, '.tools'), { recursive: true })
   let handle = await launchApp(dataDir)
-  let monitor: ReturnType<typeof spawn> | undefined
+  let monitor: ReturnType<typeof startMonitor> | undefined
   const resourceOutput = process.env.PLUMELENS_RESOURCE_REPORT
   try {
     await waitForEngineReady(handle.page, dataDir)
@@ -119,20 +120,11 @@ test('Windows: cold start, real photo analysis, export, clean exit and history r
         readFileSync(join(logs, latest), 'utf8').match(/Started server process \[(\d+)\]/)?.[1],
       )
       expect(pid).toBeGreaterThan(0)
-      monitor = spawn(
-        process.env.PLUMELENS_PYTHON!,
-        [
-          join(REPO_ROOT, 'scripts', 'monitor-windows.py'),
-          '--pid',
-          String(pid),
-          '--seconds',
-          '6600',
-          '--stop-file',
-          resourceOutput + '.stop',
-          '--output',
-          resourceOutput,
-        ],
-        { windowsHide: true, stdio: 'ignore' },
+      monitor = startMonitor(
+        join(REPO_ROOT, 'scripts', 'monitor-windows.py'),
+        pid,
+        6600,
+        resourceOutput,
       )
     }
     const measuredStart = performance.now()
@@ -171,8 +163,7 @@ test('Windows: cold start, real photo analysis, export, clean exit and history r
       )
       .toBe(photos.length)
     if (resourceOutput && monitor) {
-      writeFileSync(resourceOutput + '.stop', '')
-      await new Promise<void>((resolve) => monitor!.once('exit', () => resolve()))
+      await monitor.stop()
       writeFileSync(
         resourceOutput + '.run.json',
         JSON.stringify(
@@ -287,7 +278,9 @@ test('Windows: cold start, real photo analysis, export, clean exit and history r
     await waitForEngineReady(handle.page, dataDir)
     await expect(handle.page.getByText('Windows 鸟片测试').first()).toBeVisible()
   } catch (error) {
-    await handle.page.screenshot({ path: test.info().outputPath('windows-failure.png') }).catch(() => {})
+    await handle.page
+      .screenshot({ path: test.info().outputPath('windows-failure.png') })
+      .catch(() => {})
     const diagnostics = await handle.page
       .evaluate(() => ({
         text: document.body.innerText,
@@ -315,8 +308,7 @@ test('Windows: cold start, real photo analysis, export, clean exit and history r
     }
     throw error
   } finally {
-    if (resourceOutput) writeFileSync(resourceOutput + '.stop', '')
-    monitor?.kill()
+    monitor?.dispose()
     await handle.app.close().catch(() => {})
   }
 })

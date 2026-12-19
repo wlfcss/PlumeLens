@@ -499,3 +499,251 @@ def test_companion_replacement_preserving_mtime_is_not_accepted_mid_job(tmp_path
     assert result.exported_count == result.companion_count == 0
     assert not list(Path(result.output_dir).rglob("*.jpg"))
     assert not list(Path(result.output_dir).rglob("*.CR3"))
+
+
+def test_flat_export_keeps_each_photo_and_its_metadata_together(tmp_path: Path) -> None:
+    root = tmp_path / "src"
+    target = tmp_path / "dst"
+    photos = []
+    for idx in range(2):
+        source = root / str(idx) / "burst.jpg"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"\xff\xd8\xff\xd9")
+        photo = _photo(source)
+        photo.id = str(idx)
+        if idx:
+            source.with_suffix(".CR3").write_bytes(b"paired raw")
+            photo.species = "白鹭"
+        photos.append(photo)
+    result = exporter._run_export(
+        library_id="lib",
+        library_name="Lib",
+        root_path=str(root),
+        target_dir=str(target),
+        photos=photos,
+        body=ExportLibraryRequest(
+            target_dir=str(target), preserve_structure=False, include_xmp_sidecars=True
+        ),
+    )
+    output = Path(result.output_dir)
+    assert result.exported_count == result.xmp_count == 2
+    assert (output / "burst-1.jpg").exists()
+    assert (output / "burst-1.CR3").read_bytes() == b"paired raw"
+    assert "白鹭" in (output / "burst-1.xmp").read_text()
+    assert not (output / "burst.xmp").exists()
+    for path in (result.manifest.csv, result.manifest.json_path):
+        assert path and str(target) not in Path(path).read_text()
+
+
+def test_disappearing_companion_rolls_back_completed_jpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, target = tmp_path / "src", tmp_path / "dst"
+    root.mkdir()
+    source, companion = root / "a.jpg", root / "a.CR3"
+    source.write_bytes(b"jpeg")
+    companion.write_bytes(b"raw")
+    original_copy = exporter._copy_file
+
+    def remove_after_copy(src, dest, **kwargs):
+        result = original_copy(src, dest, **kwargs)
+        if src == source:
+            companion.rename(root / "moved.CR3")
+        return result
+
+    monkeypatch.setattr(exporter, "_copy_file", remove_after_copy)
+    result = exporter._run_export(
+        library_id="lib",
+        library_name="Lib",
+        root_path=str(root),
+        target_dir=str(target),
+        photos=[_photo(source)],
+        body=ExportLibraryRequest(target_dir=str(target), include_xmp_sidecars=True),
+    )
+    assert result.failed_count == 1
+    assert result.exported_count == result.companion_count == result.xmp_count == 0
+    assert {p.suffix for p in Path(result.output_dir).iterdir()} == {".csv", ".json"}
+
+
+@pytest.mark.parametrize("when", ["before_freeze", "after_freeze", "missing"])
+async def test_raw_inference_and_raw_only_delivery_do_not_depend_on_jpeg(
+    analyzed_raw_input, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    db, source, raw, target = analyzed_raw_input
+    async with db.transaction() as conn:
+        await conn.execute(
+            "UPDATE photos SET scan_fingerprint=?", (source_fingerprint(source, raw),)
+        )
+    if when == "after_freeze":
+        create = exporter._create_output_dir
+
+        def change_jpeg(path: Path) -> Path:
+            source.write_bytes(b"unrelated JPEG")
+            return create(path)
+
+        monkeypatch.setattr(exporter, "_create_output_dir", change_jpeg)
+    elif when == "missing":
+        source.unlink()
+    else:
+        source.write_bytes(b"unrelated JPEG")
+    body = ExportLibraryRequest(target_dir=str(target), formats=["CR3"])
+    result = await exporter.export_library(db, "lib", body)
+    assert result.failed_count == result.skipped_missing == 0
+    assert result.companion_count == 1
+    assert next(target.rglob("*.CR3")).read_bytes() == raw.read_bytes()
+    assert not list(target.rglob("*.jpg"))
+    if when == "before_freeze":
+        body.formats = ["JPG"]
+        with pytest.raises(exporter.ExportError) as caught:
+            await exporter.export_library(db, "lib", body)
+        assert caught.value.code == "source_changed"
+
+
+async def test_jpeg_only_still_depends_on_raw_inference_after_snapshot(
+    analyzed_raw_input, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _source, raw, target = analyzed_raw_input
+    create = exporter._create_output_dir
+
+    def change_raw(path: Path) -> Path:
+        raw.write_bytes(b"other bird")
+        return create(path)
+
+    monkeypatch.setattr(exporter, "_create_output_dir", change_raw)
+    result = await exporter.export_library(
+        db, "lib", ExportLibraryRequest(target_dir=str(target), formats=["JPG"])
+    )
+    assert result.failed_count == 1
+    assert not list(target.rglob("*.jpg"))
+
+
+@pytest.mark.parametrize("changed", ["replaced", "legacy_replaced", "unpaired", "needs_rescan"])
+async def test_export_respects_scanned_pair_even_when_inference_uses_jpeg(
+    analyzed_raw_input, changed: str
+) -> None:
+    db, source, raw, target = analyzed_raw_input
+    paired = changed != "unpaired"
+    fingerprint = source_fingerprint(source, raw if paired else None)
+    async with db.transaction() as conn:
+        await conn.execute(
+            "UPDATE photos SET scan_fingerprint=?, companion_path=?, input_needs_scan=?",
+            (
+                None if changed == "legacy_replaced" else fingerprint,
+                str(raw) if paired else None,
+                int(changed == "needs_rescan"),
+            ),
+        )
+        await conn.execute(
+            "UPDATE analysis_results SET source_path=?, source_hash=?, source_fingerprint=?",
+            (str(source), hashlib.sha256(source.read_bytes()).hexdigest(), fingerprint),
+        )
+    body = ExportLibraryRequest(target_dir=str(target))
+    if not paired:
+        result = await exporter.export_library(db, "lib", body)
+        assert result.exported_count == 1
+        assert result.companion_count == 0
+        assert not list(target.rglob("*.CR3"))
+        return
+    if changed.endswith("replaced"):
+        previous = raw.stat()
+        replacement = raw.with_suffix(".new")
+        replacement.write_bytes(b"x" * previous.st_size)
+        os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        replacement.replace(raw)
+    with pytest.raises(exporter.ExportError) as caught:
+        await exporter.export_library(db, "lib", body)
+    assert caught.value.code == "source_changed"
+    assert not target.exists()
+    if changed.endswith("replaced"):
+        # A stale RAW does not prevent delivery of the unchanged, verified JPEG alone.
+        body.formats = ["JPG"]
+        result = await exporter.export_library(db, "lib", body)
+        assert result.exported_count == 1 and result.companion_count == 0
+
+
+def test_case_variant_raw_does_not_shadow_embedded_jpeg_xmp(tmp_path: Path) -> None:
+    root, target = tmp_path / "src", tmp_path / "dst"
+    jpeg, raw = root / "a" / "bird.jpg", root / "b" / "BIRD.CR3"
+    jpeg.parent.mkdir(parents=True)
+    raw.parent.mkdir()
+    jpeg.write_bytes(b"\xff\xd8\xff\xd9")
+    raw.write_bytes(b"raw")
+    second = _photo(raw)
+    second.id = "p2"
+    result = exporter._run_export(
+        library_id="lib",
+        library_name="Lib",
+        root_path=str(root),
+        target_dir=str(target),
+        photos=[_photo(jpeg), second],
+        body=ExportLibraryRequest(
+            target_dir=str(target), preserve_structure=False, include_xmp_sidecars=True
+        ),
+    )
+    output = Path(result.output_dir)
+    assert result.exported_count == result.xmp_count == 2
+    assert (output / "bird.jpg").is_file()
+    assert (output / "BIRD-1.CR3").is_file()
+    assert (output / "BIRD-1.xmp").is_file()
+    assert not (output / "BIRD.xmp").exists()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"formats": ["JPG"]}, {"copy_files": False, "include_xmp_sidecars": True}, {}],
+)
+async def test_missing_inference_raw_skips_group_for_every_delivery_mode(
+    analyzed_raw_input, options
+):
+    db, _source, raw, target = analyzed_raw_input
+    raw.unlink()
+    body = ExportLibraryRequest(target_dir=str(target), **options)
+    result = await exporter.export_library(db, "lib", body)
+    assert result.skipped_missing == result.selected_count == 1
+    assert result.exported_count == result.companion_count == result.xmp_count == 0
+    assert result.failed_count == 0
+
+
+def test_missing_group_does_not_reserve_space_for_undeliverable_files(tmp_path: Path):
+    valid = tmp_path / "valid.jpg"
+    valid.write_bytes(b"jpeg")
+    raw = tmp_path / "missing.CR3"
+    raw.write_bytes(b"raw" * 1024)
+    missing = _photo(raw.with_suffix(".jpg"))
+    missing.companion_path = str(raw)
+    body = ExportLibraryRequest(target_dir=str(tmp_path / "out"), include_xmp_sidecars=True)
+    expected = exporter._estimate_export_bytes([_photo(valid)], body)
+    assert exporter._estimate_export_bytes([_photo(valid), missing], body) == expected
+    exporter._freeze_file_inputs([missing], body)
+    Path(missing.file_path).write_bytes(b"reappeared")
+    assert exporter._estimate_export_bytes([missing], body) == 0
+
+
+@pytest.mark.parametrize("decision", ["reject", "usable", None])
+async def test_later_pairing_keeps_standalone_raw_decision_and_delivers_once(
+    analyzed_raw_input, decision
+):
+    db, _source, raw, target = analyzed_raw_input
+    async with db.transaction() as conn:
+        await conn.execute(
+            "INSERT INTO photos (id,library_id,file_path,file_name,file_size,file_mtime,file_hash,"
+            "format,created_at) VALUES ('raw','lib',?,'a.CR3',?,'now',?,'CR3','now')",
+            (str(raw), raw.stat().st_size, hashlib.sha256(raw.read_bytes()).hexdigest()),
+        )
+        if decision:
+            await conn.execute(
+                "INSERT INTO photo_decisions (photo_id,decision,updated_at) VALUES ('raw',?,'now')",
+                (decision,),
+            )
+    formats = await exporter.list_export_formats(db, "lib")
+    stat = next(f for f in formats if f.ext == "CR3")
+    assert stat.count == 1 and stat.bytes == raw.stat().st_size
+    body = ExportLibraryRequest(target_dir=str(target), formats=["CR3"], include_xmp_sidecars=True)
+    result = await exporter.export_library(db, "lib", body)
+    expected = int(decision != "reject")
+    assert result.selected_count == result.xmp_count == expected
+    assert result.exported_count + result.companion_count == expected
+    assert len(list(target.rglob("*.CR3"))) == len(list(target.rglob("*.xmp"))) == expected
+    if expected:
+        rating = 4 if decision == "usable" else 5
+        assert f'xmp:Rating="{rating}"' in next(target.rglob("*.xmp")).read_text(encoding="utf-8")

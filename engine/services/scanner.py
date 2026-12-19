@@ -19,12 +19,23 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
+import aiosqlite
 import structlog
 from PIL import ExifTags, Image
 
 from engine.core.database import Database
 from engine.core.orientation import display_dimensions, raw_orientation
 from engine.pipeline.preprocess import IMAGE_EXTENSIONS, RAW_EXTENSIONS, SUPPORTED_EXTENSIONS
+from engine.services.library_relink import matches_recorded_hashes
+from engine.services.photo_input import (
+    SourceStamp,
+    encode_source_fingerprint,
+    input_fingerprint_baseline,
+    invalidate_derived_input,
+    mark_source_changed,
+    source_fingerprint,
+    source_stamp,
+)
 from engine.services.photo_input import sha256_file as _sha256_file
 
 logger = structlog.stdlib.get_logger()
@@ -686,17 +697,20 @@ async def refresh_library_exif(
 
     last_rowid = 0
     while True:
-        async with db.conn.execute(
-            "SELECT rowid AS scan_rowid, id, file_path, exif_json, input_revision "
-            "FROM photos WHERE library_id = ? AND rowid > ? "
-            "ORDER BY rowid LIMIT ?",
-            (library_id, last_rowid, batch_size),
-        ) as cur:
+        async with (
+            db.read_snapshot() as conn,
+            conn.execute(
+                "SELECT rowid AS scan_rowid,id,file_path,exif_json,input_revision,"
+                "companion_path,scan_fingerprint "
+                "FROM photos WHERE library_id = ? AND input_needs_scan=0 AND rowid > ? "
+                "ORDER BY rowid LIMIT ?",
+                (library_id, last_rowid, batch_size),
+            ) as cur,
+        ):
             rows = await cur.fetchall()
         if not rows:
             break
 
-        batch_refreshed = 0
         for row in rows:
             last_rowid = int(row["scan_rowid"])
             photo_id = str(row["id"])
@@ -704,27 +718,46 @@ async def refresh_library_exif(
             if not _is_incomplete(row["exif_json"]):
                 skipped += 1
                 continue
-            if not file_path.exists():  # noqa: ASYNC240
-                # 文件丢了，跳过（path_missing 状态会由别处提示）
-                failed += 1
-                continue
             try:
+                companion = Path(row["companion_path"]) if row["companion_path"] else None
+                _, _, before = await asyncio.to_thread(_scan_stamps, file_path, companion)
+                if row["scan_fingerprint"] and row["scan_fingerprint"] != before:
+                    skipped += 1
+                    continue
                 meta = await asyncio.to_thread(_probe_image_meta, file_path)
                 new_exif = meta.get("exif_json")
                 if new_exif is None:
                     failed += 1
                     continue
                 async with db.transaction() as conn:
-                    await conn.execute(
-                        "UPDATE photos SET exif_json = ? WHERE id = ? AND input_revision = ?",
-                        (new_exif, photo_id, row["input_revision"]),
-                    )
-                refreshed += 1
-                batch_refreshed += 1
+                    if before != source_fingerprint(file_path, companion):
+                        skipped += 1
+                        continue
+                    async with conn.execute(
+                        "UPDATE photos SET exif_json=? WHERE id=? AND input_revision=? "
+                        "AND scan_fingerprint IS ? AND exif_json IS ? RETURNING id",
+                        (
+                            new_exif,
+                            photo_id,
+                            row["input_revision"],
+                            row["scan_fingerprint"],
+                            row["exif_json"],
+                        ),
+                    ) as updated:
+                        if await updated.fetchone() is None:
+                            skipped += 1
+                        else:
+                            refreshed += 1
+            except FileNotFoundError:
+                failed += 1
             except Exception as e:
                 logger.warning("EXIF refresh failed", photo_id=photo_id, error=str(e))
                 failed += 1
 
+    if refreshed:
+        from engine.services import archive_cache
+
+        archive_cache.invalidate()
     return {"refreshed": refreshed, "skipped": skipped, "failed": failed}
 
 
@@ -733,6 +766,26 @@ def _light_fingerprint(path: Path) -> tuple[int, str]:
     stat = path.stat()
     mtime = datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
     return stat.st_size, mtime
+
+
+def _scan_stamps(path: Path, companion: Path | None) -> tuple[SourceStamp, SourceStamp | None, str]:
+    primary = source_stamp(path)
+    other = source_stamp(companion) if companion else None
+    if not primary or not primary.regular or (companion and (not other or not other.regular)):
+        raise FileNotFoundError("Source unavailable during scan")
+    return primary, other, encode_source_fingerprint(path, primary, companion, other)
+
+
+def _stamp_changes(recorded: str | None, current: str) -> tuple[bool, bool]:
+    """Identify a replacement even when both size and write time were preserved."""
+    if not recorded or recorded == current:
+        return False, False
+    try:
+        old_primary, old_companion = json.loads(recorded)
+    except (ValueError, TypeError):
+        return True, True
+    primary, companion = json.loads(current)
+    return old_primary != primary, old_companion != companion
 
 
 def _walk_supported_files(root: Path, recursive: bool) -> list[Path]:
@@ -813,6 +866,39 @@ def _resolve_pairs(
     return primaries, companions
 
 
+async def _existing_raw_entries(
+    db: Database, library_id: str, companions: dict[str, _CompanionInfo | None]
+) -> list[Path]:
+    """Keep scanning former standalone RAWs without creating rows for new companions."""
+    paths = {str(comp.path) for comp in companions.values() if comp}
+    if not paths:
+        return []
+    async with (
+        db.read_snapshot() as reader,
+        reader.execute("SELECT file_path FROM photos WHERE library_id=?", (library_id,)) as cur,
+    ):
+        return [Path(row["file_path"]) async for row in cur if row["file_path"] in paths]
+
+
+async def _companion_hashes(
+    conn: aiosqlite.Connection, photo: aiosqlite.Row, baseline: str
+) -> set[str]:
+    """Only RAW inference for this exact scanned input can attest to its content."""
+    async with conn.execute(
+        "SELECT DISTINCT source_hash FROM analysis_results "
+        "WHERE photo_id=? AND input_revision=? AND input_hash IS ? "
+        "AND source_path=? AND source_fingerprint=? AND source_hash IS NOT NULL",
+        (
+            photo["id"],
+            photo["input_revision"],
+            photo["file_hash"],
+            photo["companion_path"],
+            baseline,
+        ),
+    ) as cur:
+        return {row["source_hash"] for row in await cur.fetchall()}
+
+
 class ScanReport:
     """Summary returned from `scan_library`."""
 
@@ -842,13 +928,12 @@ async def scan_library(
     规则：
     - 新增文件（path 不在库）：INSERT 新 photo 行
     - 路径已存在 + (size, mtime) 变化：UPDATE（file_hash 清空，等待阶段 2 重算）
-    - 路径已存在 + (size, mtime) 不变：跳过
+    - 路径已存在且主片与同伴的物理指纹不变：跳过
     - 库中存在但文件系统已消失的 photo：不在本函数处理（由单独的清理流程）
 
-    不做 SHA-256 计算，保证首扫体验。分析任务需等阶段 2 写入 file_hash。
+    首扫不计算 SHA-256。复扫时仅对物理身份变化的同大小文件核验已有哈希。
     """
     from engine.services import archive_cache
-    from engine.services.photo_input import invalidate_derived_input
 
     scan_t0 = time.perf_counter()
     report = ScanReport()
@@ -857,6 +942,9 @@ async def scan_library(
     walk_ms = (time.perf_counter() - t_walk) * 1000
     t_pair = time.perf_counter()
     files, companion_map = await asyncio.to_thread(_resolve_pairs, raw_files)
+    # The JPEG remains the primary. Legacy RAW rows have their own history and
+    # must still be able to clear input_needs_scan when the pair forms.
+    files.extend(await _existing_raw_entries(db, library_id, companion_map))
     pair_ms = (time.perf_counter() - t_pair) * 1000
     format_counts: dict[str, int] = {}
     for p in files:
@@ -866,36 +954,82 @@ async def scan_library(
     for path in files:
         path_key = str(path)
         try:
-            size, mtime = await asyncio.to_thread(_light_fingerprint, path)
             comp = companion_map.get(path_key)
             comp_path = str(comp.path) if comp else None
             comp_format = comp.format if comp else None
-            comp_size, comp_mtime = (
-                await asyncio.to_thread(_light_fingerprint, comp.path) if comp else (None, None)
+            primary, other, fingerprint = await asyncio.to_thread(
+                _scan_stamps, path, comp.path if comp else None
             )
-            async with db.conn.execute(
-                "SELECT * FROM photos WHERE file_path=?", (path_key,)
-            ) as cur:
+            size, mtime = primary.size, primary.mtime
+            comp_size, comp_mtime = (other.size, other.mtime) if other else (None, None)
+            async with (
+                db.read_snapshot() as reader,
+                reader.execute("SELECT * FROM photos WHERE file_path=?", (path_key,)) as cur,
+            ):
                 previous = await cur.fetchone()
+                baseline = None
+                if previous is not None:
+                    baseline, _ = await input_fingerprint_baseline(reader, previous)
+            if previous is not None and previous["library_id"] != library_id:
+                report.errors.append(
+                    (path_key, f"belongs to another library ({previous['library_id']})")
+                )
+                continue
+            primary_replaced, companion_replaced = _stamp_changes(baseline, fingerprint)
             unchanged = previous is not None and (
                 not previous["input_needs_scan"]
+                and not primary_replaced
                 and int(previous["file_size"]) == size
                 and str(previous["file_mtime"]) == mtime
             )
             same_companion = previous is not None and (
-                previous["companion_path"] == comp_path
+                not companion_replaced
+                and previous["companion_path"] == comp_path
                 and previous["companion_size"] == comp_size
                 and previous["companion_mtime"] == comp_mtime
             )
-            if unchanged and same_companion:
+            if previous and unchanged and same_companion and previous["scan_fingerprint"]:
                 report.unchanged += 1
                 continue
+            # A touch, permission change or identical copy should not cost
+            # the user existing overrides. Prove identity outside the writer.
+            verified_companion_hashes: set[str] = set()
+            if (
+                previous is not None
+                and not previous["input_needs_scan"]
+                and not same_companion
+                and baseline is not None
+                and other is not None
+                and comp is not None
+                and previous["companion_path"] == comp_path
+                and previous["companion_size"] == comp_size
+            ):
+                async with db.read_snapshot() as reader:
+                    hashes = await _companion_hashes(reader, previous, baseline)
+                if hashes and await asyncio.to_thread(
+                    matches_recorded_hashes, comp.path, other, hashes
+                ):
+                    verified_companion_hashes = hashes
+                    same_companion = True
+            verified_hash = None
+            if (
+                previous is not None
+                and not previous["input_needs_scan"]
+                and (not unchanged or not previous["scan_fingerprint"])
+                and (same_companion or not previous["scan_fingerprint"])
+                and previous["file_size"] == size
+                and previous["file_hash"]
+            ):
+                verified_hash = await asyncio.to_thread(_sha256_file, path)
+                unchanged = verified_hash == previous["file_hash"] and (same_companion or unchanged)
+                # A legacy hash may have been collected *after* a replacement.
+                # Without an earlier physical stamp, check the scan metadata too.
+                if not primary_replaced and previous["file_mtime"] != mtime:
+                    unchanged = False
             meta = await asyncio.to_thread(_probe_image_meta, path) if not unchanged else None
             async with db.transaction() as conn:
-                if _light_fingerprint(path) != (size, mtime):
+                if fingerprint != source_fingerprint(path, comp.path if comp else None):
                     raise RuntimeError("Source changed during metadata scan; retry scanning")
-                if comp and _light_fingerprint(comp.path) != (comp_size, comp_mtime):
-                    raise RuntimeError("Companion changed during metadata scan; retry scanning")
                 # Re-read under ownership: simultaneous rescans must not insert
                 # twice or bump the revision based on an outdated read.
                 async with conn.execute(
@@ -908,12 +1042,14 @@ async def scan_library(
                     )
                     continue
                 if current is None:
+                    if path_key not in companion_map:
+                        continue  # Never insert a companion as a new standalone photo.
                     meta = meta or {}
                     await conn.execute(
                         "INSERT INTO photos (id,file_path,file_name,file_size,file_mtime,format,"
                         "width,height,exif_json,companion_path,companion_format,companion_size,"
-                        "companion_mtime,created_at,library_id) VALUES "
-                        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "companion_mtime,created_at,library_id,scan_fingerprint) VALUES "
+                        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             str(uuid.uuid4()),
                             path_key,
@@ -930,21 +1066,76 @@ async def scan_library(
                             comp_mtime,
                             now,
                             library_id,
+                            fingerprint,
                         ),
                     )
                     report.added += 1
                     continue
+                current_baseline, conflict = await input_fingerprint_baseline(conn, current)
+                primary_replaced, companion_replaced = _stamp_changes(current_baseline, fingerprint)
                 primary_changed = (
                     bool(current["input_needs_scan"])
+                    or primary_replaced
+                    or (verified_hash is not None and verified_hash != current["file_hash"])
                     or int(current["file_size"]) != size
                     or current["file_mtime"] != mtime
                 )
-                companion_changed = (
+                companion_changed = companion_replaced or (
                     current["companion_path"],
                     current["companion_size"],
                     current["companion_mtime"],
                 ) != (comp_path, comp_size, comp_mtime)
-                if not primary_changed and not companion_changed:
+                if (
+                    companion_changed
+                    and verified_companion_hashes
+                    and current_baseline is not None
+                    and current_baseline == baseline
+                    and current["companion_path"] == comp_path
+                    and current["companion_size"] == comp_size
+                    and await _companion_hashes(conn, current, current_baseline)
+                    == verified_companion_hashes
+                ):
+                    companion_changed = False
+                # A stamp already matching today's bytes can itself be from a
+                # late backfill. Never rebase it over different scan metadata.
+                metadata_matches = (
+                    primary_replaced
+                    or current["file_mtime"] == mtime
+                    or (
+                        meta is not None
+                        and all(current[k] == meta.get(k) for k in ("width", "height", "exif_json"))
+                    )
+                )
+                if (
+                    not conflict
+                    and not companion_changed
+                    and (
+                        not primary_changed
+                        or (
+                            verified_hash is not None
+                            and verified_hash == current["file_hash"]
+                            and not current["input_needs_scan"]
+                            and metadata_matches
+                        )
+                    )
+                ):
+                    await conn.execute(
+                        "UPDATE photos SET scan_fingerprint=?,file_mtime=?,companion_mtime=? "
+                        "WHERE id=?",
+                        (fingerprint, mtime, comp_mtime, current["id"]),
+                    )
+                    await conn.execute(
+                        "UPDATE analysis_results SET source_fingerprint=? "
+                        "WHERE photo_id=? AND input_revision=? AND input_hash IS ? "
+                        "AND source_fingerprint IS ?",
+                        (
+                            fingerprint,
+                            current["id"],
+                            current["input_revision"],
+                            current["file_hash"],
+                            current_baseline,
+                        ),
+                    )
                     report.unchanged += 1
                     continue
                 # EXIF work was deliberately outside the write scope. If another
@@ -953,9 +1144,10 @@ async def scan_library(
                     raise RuntimeError("Photo changed during concurrent scan; retry scanning")
                 await conn.execute(
                     "UPDATE photos SET companion_path=?,companion_format=?,companion_size=?,"
-                    "companion_mtime=?,input_revision=input_revision+1,input_needs_scan=0 "
+                    "companion_mtime=?,scan_fingerprint=?,"
+                    "input_revision=input_revision+1,input_needs_scan=0 "
                     "WHERE id=?",
-                    (comp_path, comp_format, comp_size, comp_mtime, current["id"]),
+                    (comp_path, comp_format, comp_size, comp_mtime, fingerprint, current["id"]),
                 )
                 if primary_changed:
                     assert meta is not None
@@ -1010,20 +1202,21 @@ async def backfill_companion_for_library(db: Database, library_id: str) -> int:
 
     Returns: 成功更新 companion 字段的 photo 行数。
     """
-    conn = db.conn
-    async with conn.execute(
-        "SELECT root_path, recursive FROM libraries WHERE id = ?",
-        (library_id,),
-    ) as cur:
-        library = await cur.fetchone()
-    async with conn.execute(
-        "SELECT file_path, companion_path FROM photos WHERE library_id = ?",
-        (library_id,),
-    ) as cur:
-        rows = await cur.fetchall()
+    async with db.read_snapshot() as conn:
+        async with conn.execute(
+            "SELECT root_path, recursive FROM libraries WHERE id = ?",
+            (library_id,),
+        ) as cur:
+            library = await cur.fetchone()
+        async with conn.execute(
+            "SELECT file_path,companion_path,input_revision,scan_fingerprint "
+            "FROM photos WHERE library_id=? AND input_needs_scan=0",
+            (library_id,),
+        ) as cur:
+            rows = await cur.fetchall()
 
     paths = [Path(str(r["file_path"])) for r in rows]
-    existing_companion = {str(r["file_path"]): r["companion_path"] for r in rows}
+    existing = {str(r["file_path"]): r for r in rows}
     if not paths:
         return 0
 
@@ -1044,32 +1237,43 @@ async def backfill_companion_for_library(db: Database, library_id: str) -> int:
 
     updated = 0
     for path_str, comp in companion_map.items():
-        if path_str not in existing_companion:
+        row = existing.get(path_str)
+        if row is None:
             continue
-        prev = existing_companion.get(path_str)
+        prev = row["companion_path"]
         new_comp_path = str(comp.path) if comp else None
         if prev == new_comp_path:
             continue
         new_format = comp.format if comp else None
-        new_size = comp.size if comp else None
-        from engine.services.photo_input import invalidate_derived_input
-
+        path = Path(path_str)
         try:
-            companion_mtime = (
-                (await asyncio.to_thread(_light_fingerprint, comp.path))[1] if comp else None
+            _, other, fingerprint = await asyncio.to_thread(
+                _scan_stamps, path, comp.path if comp else None
             )
         except OSError:
             continue
+        if _stamp_changes(row["scan_fingerprint"], fingerprint)[0]:
+            continue  # A changed primary needs a real scan, including metadata and SHA.
         async with db.transaction() as tx:
-            await tx.execute(
-                "UPDATE photos SET companion_path=?,companion_format=?,companion_size=?,"
-                "companion_mtime=?,input_revision=input_revision+1 "
-                "WHERE library_id=? AND file_path=? AND companion_path IS ?",
-                (new_comp_path, new_format, new_size, companion_mtime, library_id, path_str, prev),
-            )
+            if source_fingerprint(path, comp.path if comp else None) != fingerprint:
+                continue
             async with tx.execute(
-                "SELECT id FROM photos WHERE library_id=? AND file_path=?",
-                (library_id, path_str),
+                "UPDATE photos SET companion_path=?,companion_format=?,companion_size=?,"
+                "companion_mtime=?,scan_fingerprint=?,input_revision=input_revision+1 "
+                "WHERE library_id=? AND file_path=? AND companion_path IS ? "
+                "AND input_revision=? AND scan_fingerprint IS ? RETURNING id",
+                (
+                    new_comp_path,
+                    new_format,
+                    other.size if other else None,
+                    other.mtime if other else None,
+                    fingerprint if row["scan_fingerprint"] else None,
+                    library_id,
+                    path_str,
+                    prev,
+                    row["input_revision"],
+                    row["scan_fingerprint"],
+                ),
             ) as cur:
                 changed = await cur.fetchone()
             if changed is not None:
@@ -1096,7 +1300,6 @@ async def _backfill_hashes_impl(db: Database, library_id: str, batch_size: int =
     Returns:
         本次调用新计算的哈希条数
     """
-    conn = db.conn
     total = 0
     skipped_count = 0
     # Use monotonic rowid cursor pagination so unreadable/missing files never
@@ -1104,11 +1307,15 @@ async def _backfill_hashes_impl(db: Database, library_id: str, batch_size: int =
     last_rowid = 0
     while True:
         query = (
-            "SELECT rowid, id, file_path, input_revision FROM photos "
+            "SELECT rowid,id,file_path,file_size,file_mtime,input_revision,companion_path,"
+            "companion_size,companion_mtime,scan_fingerprint FROM photos "
             "WHERE library_id = ? AND input_needs_scan=0 AND file_hash IS NULL "
             "AND rowid > ? ORDER BY rowid ASC LIMIT ?"
         )
-        async with conn.execute(query, (library_id, last_rowid, batch_size)) as cur:
+        async with (
+            db.read_snapshot() as conn,
+            conn.execute(query, (library_id, last_rowid, batch_size)) as cur,
+        ):
             rows = list(await cur.fetchall())
         if not rows:
             break
@@ -1117,12 +1324,40 @@ async def _backfill_hashes_impl(db: Database, library_id: str, batch_size: int =
         for row in rows:
             photo_id = str(row["id"])
             file_path = Path(str(row["file_path"]))
+            companion = Path(row["companion_path"]) if row["companion_path"] else None
             try:
-                from engine.services.photo_input import source_fingerprint
-
-                before = await asyncio.to_thread(source_fingerprint, file_path)
+                if row["scan_fingerprint"] is None:
+                    # Compare the same stat snapshots that will be published
+                    # with the hash, including the optional RAW fallback.
+                    primary, other, before = await asyncio.to_thread(
+                        _scan_stamps, file_path, companion
+                    )
+                    changed = (
+                        primary.size != row["file_size"]
+                        or primary.mtime != row["file_mtime"]
+                        or (other.size if other else None) != row["companion_size"]
+                        or (other.mtime if other else None) != row["companion_mtime"]
+                    )
+                else:
+                    before = await asyncio.to_thread(source_fingerprint, file_path, companion)
+                    changed = before != row["scan_fingerprint"]
+                if changed:
+                    await mark_source_changed(
+                        db,
+                        photo_id,
+                        row["input_revision"],
+                        expected_scan_fingerprint=row["scan_fingerprint"],
+                    )
+                    skipped_count += 1
+                    continue
                 sha = await asyncio.to_thread(_sha256_file, file_path)
-                if before != await asyncio.to_thread(source_fingerprint, file_path):
+                if before != await asyncio.to_thread(source_fingerprint, file_path, companion):
+                    await mark_source_changed(
+                        db,
+                        photo_id,
+                        row["input_revision"],
+                        expected_scan_fingerprint=row["scan_fingerprint"],
+                    )
                     skipped_count += 1
                     continue
             except FileNotFoundError:
@@ -1138,13 +1373,27 @@ async def _backfill_hashes_impl(db: Database, library_id: str, batch_size: int =
                 skipped_count += 1
                 continue
             async with db.transaction() as tx:
-                if before != source_fingerprint(file_path):
+                if before != source_fingerprint(file_path, companion):
+                    await mark_source_changed(
+                        db,
+                        photo_id,
+                        row["input_revision"],
+                        expected_scan_fingerprint=row["scan_fingerprint"],
+                    )
                     skipped_count += 1
                     continue
                 async with tx.execute(
-                    "UPDATE photos SET file_hash=? WHERE id=? AND input_revision=? "
-                    "AND file_path=? AND file_hash IS NULL RETURNING id",
-                    (sha, photo_id, row["input_revision"], str(file_path)),
+                    "UPDATE photos SET file_hash=?,scan_fingerprint=? "
+                    "WHERE id=? AND input_revision=? "
+                    "AND file_path=? AND file_hash IS NULL AND scan_fingerprint IS ? RETURNING id",
+                    (
+                        sha,
+                        before,
+                        photo_id,
+                        row["input_revision"],
+                        str(file_path),
+                        row["scan_fingerprint"],
+                    ),
                 ) as updated:
                     total += int(await updated.fetchone() is not None)
 

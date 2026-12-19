@@ -46,6 +46,7 @@ afterEach(() => {
   vi.clearAllTimers()
   vi.useRealTimers()
   vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
   Object.defineProperty(process, 'platform', originalPlatform)
 })
 
@@ -59,11 +60,66 @@ function managerWith(...children: EngineChild[]) {
 }
 
 describe('Windows engine startup supervision', () => {
+  it('bounds a crash loop even if every engine first reports ready', async () => {
+    const children = Array.from({ length: 4 }, () => new EngineChild())
+    const { manager, error } = managerWith(...children)
+    const crashed = vi.fn()
+    manager.on('crashed', crashed)
+    await manager.start()
+    for (const [index, delay] of [2_000, 5_000, 10_000].entries()) {
+      children[index]!.report('PLUMELENS_PORT 45678\nPLUMELENS_READY')
+      children[index]!.exit(1)
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(spawn).toHaveBeenCalledTimes(index + 1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(spawn).toHaveBeenCalledTimes(index + 2)
+    }
+    children[3]!.report('PLUMELENS_PORT 45678\nPLUMELENS_READY')
+    children[3]!.exit(1)
+    expect(crashed.mock.calls.map(([event]) => event.restartCount)).toEqual([1, 2, 3])
+    expect(error).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('recovers an unexpected clean exit and restores the budget after stable health checks', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }))
+    const first = new EngineChild()
+    const second = new EngineChild()
+    const { manager } = managerWith(first, second)
+    const crashed = vi.fn()
+    manager.on('crashed', crashed)
+    await manager.start()
+    first.report('PLUMELENS_PORT 45678\nPLUMELENS_READY')
+    first.exit(0)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(spawn).toHaveBeenCalledTimes(2)
+    second.report('PLUMELENS_PORT 45679\nPLUMELENS_READY')
+    await vi.advanceTimersByTimeAsync(60_000)
+    second.exit(1)
+    expect(crashed.mock.calls.map(([event]) => event.restartCount)).toEqual([1, 1])
+    await manager.stop()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('retains a running child while a stop error is followed by an actual exit', async () => {
+    const child = new EngineChild()
+    const { manager } = managerWith(child)
+    await manager.start()
+    const stopped = manager.stop()
+    child.emit('error', new Error('shutdown failed'))
+    expect(manager.getEnginePids()).toEqual([child.pid])
+    child.exit(0)
+    await stopped
+    expect(manager.getEnginePids()).toEqual([])
+  })
+
   it('keeps a progressing cold start alive beyond the former 180-second deadline', async () => {
     const child = new EngineChild()
     const { manager, error } = managerWith(child)
+    vi.stubEnv('PLUMELENS_HOST', 'localhost')
     await manager.start()
     expect(spawn).toHaveBeenCalledOnce()
+    expect(vi.mocked(spawn).mock.calls[0]?.[2]?.env?.PLUMELENS_HOST).toBe('127.0.0.1')
     expect(child.stdout.listenerCount('data')).toBe(1)
     child.report('PLUMELENS_STARTUP server_import')
     await vi.advanceTimersByTimeAsync(147_000)

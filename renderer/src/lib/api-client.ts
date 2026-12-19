@@ -405,12 +405,7 @@ export interface BestDetection {
   // photo-level species_source 由 best detection 决定，但 detection-level 才是
   // 羽迹聚合 / confirm 按钮显隐的真实依据。
   species_source?:
-    | 'none'
-    | 'model'
-    | 'model_unconfirmed'
-    | 'manual'
-    | 'group_consensus'
-    | 'conflict'
+    'none' | 'model' | 'model_unconfirmed' | 'manual' | 'group_consensus' | 'conflict'
   // Summary rows keep the leading candidate's signals, while review owns the full list.
   candidate_confidence?: number | null
   candidate_recognition_state?: SpeciesCandidate['recognition_state'] | null
@@ -454,12 +449,7 @@ export interface PhotoRow {
   species_english?: string | null
   manual_species: boolean
   species_source?:
-    | 'none'
-    | 'model'
-    | 'model_unconfirmed'
-    | 'manual'
-    | 'group_consensus'
-    | 'conflict'
+    'none' | 'model' | 'model_unconfirmed' | 'manual' | 'group_consensus' | 'conflict'
   model_species?: string | null
   model_species_latin?: string | null
   group_species?: string | null
@@ -923,22 +913,26 @@ export const api = {
     birdIndex: number,
     species: SpeciesOverrideValue | null,
     bbox?: SpeciesOverrideBBox | null,
+    inputRevision?: number,
+    reviewedBoxes?: SpeciesOverrideBBox[],
   ) => {
     // bbox 在 set 和 clear 两种路径都送 — clear 时后端用它 IoU 反查 DB 实际行的
     // bird_index,避免 pipeline_version bump 后 caller 看到的下标 ≠ DB 下标导致删错行。
     const bboxBody = bbox ? { x1: bbox.x1, y1: bbox.y1, x2: bbox.x2, y2: bbox.y2 } : null
     return request<SpeciesOverrideRow>(`/decisions/photo/${photoId}/species/${birdIndex}`, {
       method: 'PUT',
-      body: JSON.stringify(
-        species
+      body: JSON.stringify({
+        input_revision: inputRevision,
+        reviewed_boxes: reviewedBoxes,
+        bbox: bboxBody,
+        ...(species
           ? {
               canonical_sci: species.canonical_sci,
               canonical_zh: species.canonical_zh ?? null,
               canonical_en: species.canonical_en ?? null,
-              bbox: bboxBody,
             }
-          : { canonical_sci: null, bbox: bboxBody },
-      ),
+          : { canonical_sci: null }),
+      }),
     })
   },
   listLibraryDecisions: (libraryId: string) =>

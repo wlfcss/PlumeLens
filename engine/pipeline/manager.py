@@ -43,7 +43,7 @@ from engine.pipeline.preprocess import (
     DEFAULT_IMAGE_SIZE,
     IMAGENET_MEAN,
     IMAGENET_STD,
-    crop_bbox,
+    crop_bbox_with_origin,
     expand_bbox_to_square,
     expand_for_iqa,
     load_image_u8,
@@ -125,8 +125,8 @@ class PipelineManager:
     Created once at app startup, stored in app.state.pipeline.
 
     Module readiness is tracked separately:
-    - Core (detector + quality assessor): required for is_ready = True
-    - Enhancements (pose, species): optional, gracefully skipped if missing
+    - The detector is required for is_ready. Strict builds also require IQA at startup.
+    - Pose and species are optional, gracefully skipped if missing.
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -137,6 +137,9 @@ class PipelineManager:
 
         self._analysis_slots = MemoryBoundLimiter(settings.analysis_concurrency)
         self.resource_profile: dict[str, object] = {}
+        # Protect snapshots and publication during shutdown. Never hold this
+        # lock during session creation or inference.
+        self._model_lock = threading.Lock()
         self._detector: BirdDetector | None = None
         # YOLO CPU fallback：CoreML/AMD EP 偶发越界或内核异常（~3% 输入触发）。
         # 首次异常时懒加载省 ~300 MB 常驻内存；记录 armed 路径以保持 pipeline_version 稳定。
@@ -533,6 +536,9 @@ class PipelineManager:
         h.update(f"yid:{self._settings.yolo_iou_dedup_threshold}".encode())
         # Crop
         h.update(f"cr:{self._settings.crop_expand_ratio}".encode())
+        if self._settings.crop_expand_ratio != 1.0:
+            # Only custom expansion used the pre-expansion pose offset in older results.
+            h.update(b"pose-origin:expanded-v2")
         h.update(f"cp:{self._settings.crop_padding_ratio}".encode())
         # IQA-specific expand crop (separate from pose crop)
         h.update(f"iqe:{self._settings.iqa_expand_ratio}".encode())
@@ -664,31 +670,37 @@ class PipelineManager:
         with self._detector_cpu_fallback_lock:
             if self._detector_cpu_fallback is not None:
                 return self._detector_cpu_fallback
+            if self._detector_cpu_fallback_path is not yolo_path:
+                return None
             try:
                 cpu_sess = create_session(
                     str(yolo_path),
                     providers=["CPUExecutionProvider"],
                 )
-                self._detector_cpu_fallback = BirdDetector(
+                fallback = BirdDetector(
                     session=cpu_sess,
                     input_size=self._settings.yolo_input_size,
                     iou_dedup_threshold=self._settings.yolo_iou_dedup_threshold,
                 )
+                with self._model_lock:
+                    if self._detector_cpu_fallback_path is yolo_path:
+                        self._detector_cpu_fallback = fallback
                 logger.info("Lazily loaded YOLO CPU fallback session", path=str(yolo_path))
             except Exception:
                 logger.exception("Failed to lazily load YOLO CPU fallback")
                 return None
-            return self._detector_cpu_fallback
+            return fallback
 
     def close(self) -> None:
         """Release resources. Called during shutdown."""
-        self._detector = None
-        self._detector_cpu_fallback = None
-        self._detector_cpu_fallback_path = None
-        self._assessor = None
-        self._pose = None
-        self._flight_classifier = None
-        self._species = None
+        with self._model_lock:
+            self._detector = None
+            self._detector_cpu_fallback = None
+            self._detector_cpu_fallback_path = None
+            self._assessor = None
+            self._pose = None
+            self._flight_classifier = None
+            self._species = None
         self._model_status = dict.fromkeys(self._model_status, False)
         self._model_providers.clear()
         self._provider_details.clear()
@@ -707,7 +719,7 @@ class PipelineManager:
         """True if at minimum the detector is loaded.
 
         检测器是所有后续步骤的入口，没它整个管线无意义。IQA/pose/species 均为
-        增强模块，单独缺失时 analyze() 会对应降级（grade 默认 usable，跳过对应步骤）。
+        增强模块，单独缺失时 analyze() 会对应降级（IQA 缺失使用 0.5，跳过缺失步骤）。
         """
         return self._detector is not None
 
@@ -747,7 +759,7 @@ class PipelineManager:
         """Run full pipeline on an image.
 
         Core flow: detect → (pose per bbox) → quality assess → grade
-        Enhancement: head+eye visible AND grade ≥ species_min_grade → species classify
+        Enhancement: grade ≥ species_min_grade → species classify
         """
         if not self.is_ready:
             msg = "Pipeline not ready: detector model not loaded"
@@ -762,11 +774,12 @@ class PipelineManager:
     def _analyze_sync(self, image_path: Path, photo_id: str) -> PipelineResult:
         """Synchronous pipeline execution (runs in thread pool)."""
         # Snapshot model handles locally so a concurrent shutdown/close() cannot null them mid-run.
-        detector = self._detector
-        detector_cpu_fallback = self._detector_cpu_fallback
-        pose_detector = self._pose
-        assessor = self._assessor
-        species_classifier = self._species
+        with self._model_lock:
+            detector = self._detector
+            detector_cpu_fallback = self._detector_cpu_fallback
+            pose_detector = self._pose
+            assessor = self._assessor
+            species_classifier = self._species
         if detector is None:
             raise RuntimeError("Pipeline closed before analysis started")
 
@@ -793,9 +806,7 @@ class PipelineManager:
         # Step 1: YOLO detection on full image（CoreML EP 偶发 GatherElements 崩 → fallback CPU）
         _t = time.perf_counter()
         try:
-            boxes = detector.detect(
-                image, confidence_threshold=self._settings.yolo_confidence
-            )
+            boxes = detector.detect(image, confidence_threshold=self._settings.yolo_confidence)
         except Exception as e:
             fallback = detector_cpu_fallback or self._get_or_load_detector_cpu_fallback()
             if fallback is not None:
@@ -831,7 +842,7 @@ class PipelineManager:
             pad_x2 = min(float(img_w), box.x2 + px)
             pad_y2 = min(float(img_h), box.y2 + py)
 
-            technical_crop = crop_bbox(
+            technical_crop, crop_origin = crop_bbox_with_origin(
                 image,
                 x1=pad_x1,
                 y1=pad_y1,
@@ -853,11 +864,6 @@ class PipelineManager:
             t_crop_ms += (time.perf_counter() - _t_crop) * 1000
 
             # Step 3a: pose detection (crop-mode)
-            # crop_origin 必须与 crop_bbox 内部 int(round(x))/int(round(y)) 取整一致 —
-            # 不然 PoseDetector 把 crop 内关键点 +offset 还原到原图时,offset 是浮点
-            # (pad_x1=10.7),实际 crop 起点是整数(11),关键点叠加在原图上会有最多
-            # 1px 漂移。
-            crop_origin = (round(pad_x1), round(pad_y1))
             pose_info = None
             _t = time.perf_counter()
             if pose_detector is not None:
@@ -897,7 +903,7 @@ class PipelineManager:
                         t_clipiqa_ms += float(timings[0])
                         t_hyperiqa_ms += float(timings[1])
             else:
-                # IQA 模型未加载 → 返回中性分数 0.5，grade 降级为 USABLE
+                # IQA 模型未加载 → 中性分数 0.5，按配置的阈值分档。
                 from engine.pipeline.models import QualityScores
 
                 scores = QualityScores(clipiqa=0.5, hyperiqa=0.5, combined=0.5)
@@ -945,9 +951,7 @@ class PipelineManager:
                             species_by_idx[idx] = cands
                     except Exception:
                         species_failed = True
-                        logger.exception(
-                            "Batched species classification failed", photo_id=photo_id
-                        )
+                        logger.exception("Batched species classification failed", photo_id=photo_id)
                 else:
                     for idx, crop in zip(gated_indices, gated_crops, strict=False):
                         try:
@@ -1058,7 +1062,7 @@ class PipelineManager:
         """Decide whether to run species classifier on this bird.
 
         Criteria（放宽后）:
-        - species model loaded
+        - caller already has a snapshot of the loaded species model
         - grade ≥ species_min_grade
 
         head/eye visibility 不再是 gate — head 不可见时仍跑识别。结果在
@@ -1066,8 +1070,6 @@ class PipelineManager:
         或可信单鸟场景共识修正后，才具备进入羽迹统计的来源条件。
         """
         del pose_info  # 显式标记 unused，对应 docstring 的"不参与判定"
-        if self._species is None:
-            return False
         min_grade_rank = _GRADE_ORDER.get(self._settings.species_min_grade, 0)
         current_rank = _GRADE_ORDER[bird_grade.value]
         return current_rank >= min_grade_rank
@@ -1106,4 +1108,8 @@ class PipelineManager:
         top = max(0, top)
         right = min(img_w, right)
         bottom = min(img_h, bottom)
-        return image[top:bottom, left:right, :].copy()
+        # Keep only views until DINO prepares each batch. A tiny box can fall
+        # back to the entire sensor image, which may be >100 MB per copy.
+        crop = image[top:bottom, left:right, :]
+        crop.setflags(write=False)
+        return crop

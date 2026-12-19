@@ -55,14 +55,16 @@ function speciesUnconfirmedCause(
   const { source } = resolveSourceFor(photo, detection)
   if (source !== 'model_unconfirmed') return null
 
+  const allowPhotoFallback = !detection || detection.isBest
   const recognitionState =
     detection?.candidateRecognitionState ??
     detection?.speciesCandidates?.[0]?.recognitionState ??
-    photo.candidateRecognitionState ??
-    photo.speciesCandidates?.[0]?.recognitionState
+    (allowPhotoFallback
+      ? (photo.candidateRecognitionState ?? photo.speciesCandidates?.[0]?.recognitionState)
+      : undefined)
   if (recognitionState === 'uncertain') return 'uncertain'
 
-  const pose = detection?.pose ?? photo.bestPose ?? null
+  const pose = detection?.pose ?? (allowPhotoFallback ? photo.bestPose : null)
   if (!pose || !pose.head_visible) return 'head'
 
   return 'generic'

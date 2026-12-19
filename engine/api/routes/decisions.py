@@ -18,6 +18,7 @@ from engine.core.database import Database
 from engine.services.decisions import (
     Decision,
     SpeciesOverride,
+    SpeciesOverrideConflict,
     count_by_decision,
     get_decision,
     list_decisions,
@@ -136,7 +137,22 @@ async def put_photo_species_override(
         (body.bbox.x1, body.bbox.y1, body.bbox.x2, body.bbox.y2) if body.bbox else None
     )
     try:
-        saved = await set_species_override(db, photo_id, bird_index, species, bbox=bbox)
+        saved = await set_species_override(
+            db,
+            photo_id,
+            bird_index,
+            species,
+            bbox=bbox,
+            expected_input_revision=body.input_revision,
+            reviewed_boxes=(
+                [(b.x1, b.y1, b.x2, b.y2) for b in body.reviewed_boxes]
+                if body.reviewed_boxes is not None
+                else None
+            ),
+            require_current_detection=True,
+        )
+    except SpeciesOverrideConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as e:
         detail = str(e)
         code = 400 if "Invalid bird index" in detail else 404

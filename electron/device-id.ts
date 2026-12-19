@@ -17,11 +17,7 @@ import { writeJsonAtomicSync } from './atomic-file'
 const execFileAsync = promisify(execFile)
 
 export type DeviceIdSource =
-  | 'macos_ioreg'
-  | 'windows_registry'
-  | 'windows_cim'
-  | 'linux_machine_id'
-  | 'fallback_random'
+  'macos_ioreg' | 'windows_registry' | 'windows_cim' | 'linux_machine_id' | 'fallback_random'
 
 export interface DeviceIdRecord {
   deviceId: string
@@ -78,11 +74,10 @@ export function anonymizeFileName(filePathOrName: string, deviceId: string): str
 
 async function probeMacMachineCode(): Promise<{ raw: string; source: DeviceIdSource } | null> {
   try {
-    const { stdout } = await execFileAsync(
-      MAC_IOREG,
-      ['-rd1', '-c', 'IOPlatformExpertDevice'],
-      { timeout: PROBE_TIMEOUT_MS, encoding: 'utf-8' },
-    )
+    const { stdout } = await execFileAsync(MAC_IOREG, ['-rd1', '-c', 'IOPlatformExpertDevice'], {
+      timeout: PROBE_TIMEOUT_MS,
+      encoding: 'utf-8',
+    })
     const uuidMatch = stdout.match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/)
     if (uuidMatch?.[1]) {
       return { raw: uuidMatch[1], source: 'macos_ioreg' }
@@ -195,11 +190,12 @@ export async function resolveDeviceId(
   options?: {
     platform?: NodeJS.Platform
     probe?: () => Promise<{ raw: string; source: DeviceIdSource } | null>
-    persist?: boolean
+    persist?: boolean | (() => boolean)
   },
 ): Promise<DeviceIdRecord> {
   const platform = options?.platform ?? process.platform
-  const persist = options?.persist ?? true
+  const shouldPersist = (): boolean =>
+    typeof options?.persist === 'function' ? options.persist() : (options?.persist ?? true)
   const cachePath = join(userDataDir, 'device-id.json')
 
   const cached = readCachedDeviceId(cachePath)
@@ -215,7 +211,7 @@ export async function resolveDeviceId(
       platform,
       createdAt: cached?.createdAt ?? new Date().toISOString(),
     }
-    if (persist) writeCachedDeviceId(cachePath, record)
+    if (shouldPersist()) writeCachedDeviceId(cachePath, record)
     return record
   }
 
@@ -227,6 +223,6 @@ export async function resolveDeviceId(
     platform,
     createdAt: new Date().toISOString(),
   }
-  if (persist) writeCachedDeviceId(cachePath, fallback)
+  if (shouldPersist()) writeCachedDeviceId(cachePath, fallback)
   return fallback
 }

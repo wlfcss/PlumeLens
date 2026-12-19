@@ -52,7 +52,7 @@ interface PlumeLensAPI {
   openFolder(): Promise<string | null>
   selectExportDirectory(): Promise<string | null>
   openLogsDir(): Promise<string>
-  logBatch?: (entries: RendererLogInput[]) => void
+  logBatch?: (entries: RendererLogInput[], revision: number) => void
   getLoggingStatus?: () => Promise<LoggingStatusSnapshot>
   setLoggingConsent?: (enabled: boolean) => Promise<LoggingStatusSnapshot>
   setLoggingEnabled?: (enabled: boolean) => Promise<LoggingStatusSnapshot>

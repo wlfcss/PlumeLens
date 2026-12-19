@@ -217,3 +217,34 @@ async def test_diagnostics_db_summary_and_logging_endpoint(
     finally:
         reconfigure_logging(enabled=False)
         await db.close()
+
+
+def test_engine_logs_hide_locations_and_sidecars_in_nested_and_standard_logs(tmp_path):
+    import logging
+
+    setup_logging(logs_dir=tmp_path, enabled=True)
+    try:
+        structlog.stdlib.get_logger("test").warning(
+            "export",
+            filename="private-bird.jpg",
+            target_dir="/Volumes/private-output",
+            detail={"latitude": 31.123456, "lon": 121.11111, "file_path": "hidden.raw"},
+            count=2,
+        )
+        logging.getLogger("test.standard").warning(
+            "Cannot read %s", "/Volumes/private-location/bird.xmp"
+        )
+    finally:
+        reconfigure_logging(enabled=False)
+    text = (tmp_path / "engine.jsonl").read_text()
+    assert '"count": 2' in text
+    for private in (
+        "private-bird",
+        "private-output",
+        "31.123456",
+        "121.11111",
+        "hidden.raw",
+        "private-location",
+        "bird.xmp",
+    ):
+        assert private not in text

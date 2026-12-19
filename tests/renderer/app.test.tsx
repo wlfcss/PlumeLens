@@ -14,6 +14,7 @@ import {
   buildArchiveMapPins,
   deriveSpeciesRecords,
   extractPhotoGps,
+  extractPhotoLocation,
 } from '@/lib/workspace-projection'
 import i18next from 'i18next'
 import { listAllSpecies, resolveSpeciesCanonicalSci } from '@/lib/species-wiki'
@@ -23,6 +24,36 @@ import type {
   PhotoRecord,
   WorkspaceSnapshot,
 } from '@/lib/workspace-types'
+
+function archivePhoto(fields: Partial<PhotoRecord> & Pick<PhotoRecord, 'id'>): PhotoRecord {
+  return {
+    folderId: 'folder-1',
+    groupId: 'group-1',
+    fileName: fields.id + '.JPG',
+    shotAt: '2026-03-21T15:59:00Z',
+    camera: '',
+    lens: '',
+    speciesName: null,
+    speciesLatinName: null,
+    speciesCandidates: [],
+    isNewSpecies: false,
+    birdCount: 0,
+    grade: 'record',
+    decision: null,
+    finalScore: null,
+    semanticScore: null,
+    technicalScore: null,
+    poseScore: null,
+    analysisStatus: 'done',
+    poseTags: [],
+    problemTags: [],
+    sceneTag: 'record_shot',
+    caption: '',
+    previewGradient: '',
+    boxes: [],
+    ...fields,
+  }
+}
 
 describe('Workspace & species domain logic', () => {
   it('keeps model extras in catalog while marking v12 membership', () => {
@@ -144,7 +175,7 @@ describe('Workspace & species domain logic', () => {
   })
 
   it('only counts archive-eligible photos and lets manual species override model species', () => {
-    const manualPhoto = {
+    const manualPhoto = archivePhoto({
       id: 'photo-manual',
       folderId: 'folder-1',
       groupId: 'group-1',
@@ -170,7 +201,7 @@ describe('Workspace & species domain logic', () => {
       grade: 'select',
       decision: null,
       finalScore: 0.78,
-    } as PhotoRecord
+    })
     const rejectedPhoto = {
       id: 'photo-reject',
       folderId: 'folder-1',
@@ -210,7 +241,7 @@ describe('Workspace & species domain logic', () => {
   it('counts a photo once when multiple detections share the same manual species', () => {
     // 不变量：单图多检测同物种（如群鹭中两只都被人工标注为白鹭），
     // 羽迹该物种照片数应为 1，而非随检测数翻倍。
-    const photo = {
+    const photo = archivePhoto({
       id: 'photo-multi-detection',
       folderId: 'folder-1',
       groupId: 'group-1',
@@ -243,7 +274,7 @@ describe('Workspace & species domain logic', () => {
       grade: 'select',
       decision: null,
       finalScore: 0.78,
-    } as PhotoRecord
+    })
     const workspace = {
       folders: [],
       groups: [],
@@ -262,7 +293,7 @@ describe('Workspace & species domain logic', () => {
 
   it('aggregates multi-species in tile display: × N / + / 等 N 种', () => {
     // 单鸟图: 按 photo-level fallback
-    const singleBird = {
+    const singleBird = archivePhoto({
       id: 'p-single',
       birdDetections: [
         {
@@ -283,7 +314,7 @@ describe('Workspace & species domain logic', () => {
       finalScore: 0.78,
       speciesName: '白鹭',
       speciesLatinName: 'Egretta garzetta',
-    } as PhotoRecord
+    })
     expect(effectiveSpeciesSummary(singleBird).confirmedEntries.map((e) => e.name)).toEqual([
       '白鹭',
     ])
@@ -390,7 +421,7 @@ describe('Workspace & species domain logic', () => {
     // 关键：多鸟图中 head 可见的 detection 进羽迹，head 不可见的不进，
     // 不被 photo-level 一刀切。photo.speciesSource 由 best detection 决定，
     // 但羽迹聚合按 detection 维度。
-    const photo = {
+    const photo = archivePhoto({
       id: 'photo-multi-mixed',
       folderId: 'folder-1',
       groupId: 'group-1',
@@ -428,7 +459,7 @@ describe('Workspace & species domain logic', () => {
       grade: 'select',
       decision: null,
       finalScore: 0.83,
-    } as PhotoRecord
+    })
     const workspace = {
       folders: [],
       groups: [],
@@ -532,7 +563,7 @@ describe('Workspace & species domain logic', () => {
       speciesLatinName: string,
       shotAt: string,
     ) =>
-      ({
+      archivePhoto({
         id,
         folderId: 'folder-1',
         groupId,
@@ -540,14 +571,14 @@ describe('Workspace & species domain logic', () => {
         shotAt,
         speciesName,
         speciesLatinName,
-        speciesSource: 'model_recognized',
+        speciesSource: 'model',
         birdCount: 1,
         analysisStatus: 'done',
         grade: 'usable',
         decision: null,
         finalScore: 0.7,
         isNewSpecies: false,
-      }) as PhotoRecord
+      })
 
     const groups = [
       { id: 'group-old', folderId: 'folder-1', containsNewSpecies: false },
@@ -581,6 +612,53 @@ describe('Workspace & species domain logic', () => {
     })
   })
 
+  it('validates axes, EXIF rationals, DMS and null-island coordinates before using GPS', () => {
+    const valid = {
+      GPSLatitudeRef: ' s ',
+      GPSLatitude: [
+        [31, 1],
+        [15, 1],
+        [0, 1],
+      ],
+      GPSLongitudeRef: 'W',
+      GPSLongitude: [{ numerator: 100, denominator: 1 }, 30, 0],
+      GPSAltitude: [21, 2],
+      GPSAltitudeRef: 1,
+    }
+    expect(extractPhotoLocation({ GPSInfo: valid })).toEqual({
+      lat: -31.25,
+      lon: -100.5,
+      alt: -10.5,
+    })
+    expect(extractPhotoGps(valid)).toEqual({ lat: -31.25, lon: -100.5 })
+    expect(extractPhotoGps({ GPSInfo: { 1: 'N', 2: 90, 3: 'E', 4: 180 } })).toEqual({
+      lat: 90,
+      lon: 180,
+    })
+    expect(extractPhotoGps({ GPSInfo: { 1: 'N', 2: 0, 3: 'E', 4: 0.001 } })).toEqual({
+      lat: 0,
+      lon: 0.001,
+    })
+    for (const invalid of [
+      { GPSLatitudeRef: undefined },
+      { GPSLatitudeRef: 'E' },
+      { GPSLongitudeRef: 'N' },
+      { GPSLatitude: [90, 0, 1] },
+      { GPSLongitude: 181 },
+      { GPSLatitude: [30, 60, 0] },
+      { GPSLatitude: [30, 0, -1] },
+      { GPSLatitude: [30, 0, 60] },
+      { GPSLatitude: -30 },
+      { GPSLatitude: [0, 0] },
+      { GPSLatitude: [1e300, 1e-300] },
+      { GPSLatitude: Number.NaN },
+      { GPSLatitude: 'Infinity' },
+      { GPSLatitude: 0.0001, GPSLongitude: 0.0009 },
+    ]) {
+      expect(extractPhotoGps({ GPSInfo: { ...valid, ...invalid } })).toBeNull()
+    }
+  })
+
   it('parses EXIF GPS and hides photos without GPS from the map', () => {
     const gps = extractPhotoGps({
       GPSInfo: {
@@ -590,7 +668,7 @@ describe('Workspace & species domain logic', () => {
         GPSLongitude: [121, 28, 48],
       },
     })
-    const gpsPhoto = {
+    const gpsPhoto = archivePhoto({
       id: 'photo-gps',
       folderId: 'folder-1',
       groupId: 'group-1',
@@ -604,7 +682,7 @@ describe('Workspace & species domain logic', () => {
       decision: null,
       finalScore: 0.7,
       exif: { GPSInfo: { 1: 'N', 2: [31, 13, 12], 3: 'E', 4: [121, 28, 48] } },
-    } as PhotoRecord
+    })
     const unlocatedPhoto = {
       ...gpsPhoto,
       id: 'photo-unlocated',
@@ -634,7 +712,7 @@ describe('Workspace & species domain logic', () => {
   })
 
   it('keeps protection categories visible before regular collected species', () => {
-    const photo = {
+    const photo = archivePhoto({
       id: 'photo-1',
       folderId: 'folder-1',
       groupId: 'group-1',
@@ -649,7 +727,7 @@ describe('Workspace & species domain logic', () => {
       grade: 'select',
       decision: null,
       finalScore: 0.78,
-    } as PhotoRecord
+    })
     const workspace = {
       folders: [],
       groups: [],
@@ -680,6 +758,9 @@ describe('Workspace & species domain logic', () => {
 
     expect(isPlainSpaceKey(plainSpace)).toBe(true)
     expect(isPlainSpaceKey(metaSpace)).toBe(false)
+    expect(isPlainSpaceKey(new KeyboardEvent('keydown', { key: ' ', isComposing: true }))).toBe(
+      false,
+    )
     expect(shouldIgnoreSelectionReviewShortcutTarget(input)).toBe(true)
     expect(shouldIgnoreSelectionReviewShortcutTarget(normalButton)).toBe(true)
     expect(shouldIgnoreSelectionReviewShortcutTarget(photoButtonChild)).toBe(false)

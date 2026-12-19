@@ -460,41 +460,39 @@ class SpeciesClassifier:
         # Run CPU PIL resize + normalization outside the GPU lock so concurrent workers
         # never stall MPS/CUDA inference while preparing their next crop tensor.
         x_cpu = preprocess_for_dinov3(crop, self.image_size)
-        tensors: dict[str, object] = {}
-        probs: NDArray[np.float32] | None = None
-        reject_score: float | None = None
+        probs, reject_scores = self._predict_batch(x_cpu)
+        return self._decode_predictions(probs[0], float(reject_scores[0]))
+
+    def _forward_batch(
+        self, batch_cpu: torch.Tensor
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        """Keep device tensors local so only CPU results survive the forward pass."""
+        x = batch_cpu.to(self.device).to(self._dtype)
+        feat = self._model.forward_features(x).float()
+        species_logits = self._model.species_head(feat)
+        reject_feat = feat.detach() if self._model.reject_detach_features else feat
+        reject_logits = self._model.reject_head(reject_feat).squeeze(1)
+        probs = torch.softmax(species_logits.float(), dim=1).cpu().numpy()
+        reject_scores = torch.sigmoid(reject_logits.float()).cpu().numpy()
+        return probs, reject_scores
+
+    def _predict_batch(
+        self, batch_cpu: torch.Tensor
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
         with self._infer_lock:
             try:
-                x = x_cpu.to(self.device).to(self._dtype)
-                tensors["x"] = x
-
-                feat = self._model.forward_features(x).float()
-                tensors["feat"] = feat
-                species_logits = self._model.species_head(feat)
-                reject_feat = feat.detach() if self._model.reject_detach_features else feat
-                reject_logits = self._model.reject_head(reject_feat).squeeze(1)
-                tensors["species_logits"] = species_logits
-                tensors["reject_logits"] = reject_logits
-
-                probs_t = torch.softmax(species_logits.float(), dim=1)
-                tensors["probs_t"] = probs_t
-                probs = probs_t[0].cpu().numpy()
-                reject_score = float(torch.sigmoid(reject_logits.float())[0].cpu().item())
+                return self._forward_batch(batch_cpu)
             finally:
-                tensors.clear()
-                infer_count = getattr(self, "_infer_count", 0) + 1
-                self._infer_count = infer_count
-                if self.device == "mps":
-                    # `.cpu()` above already synchronizes the MPS command buffer for the result.
-                    # Only flush the Metal allocator pool periodically to avoid per-bird OS realloc.
-                    if infer_count % _MPS_EMPTY_CACHE_INTERVAL == 0:
+                previous = getattr(self, "_infer_count", 0)
+                self._infer_count = previous + len(batch_cpu)
+                # A multi-bird batch may cross a flush boundary without landing
+                # on it. Both single and batch calls share the same counter.
+                interval = _MPS_EMPTY_CACHE_INTERVAL
+                if self._infer_count // interval > previous // interval:
+                    if self.device == "mps":
                         torch.mps.empty_cache()
-                elif self.device == "cuda" and infer_count % _MPS_EMPTY_CACHE_INTERVAL == 0:
-                    # `.cpu()` above already synchronizes the CUDA/ROCm stream for the result.
-                    # Throttle cache flushes to avoid stalling multi-bird/batch throughput.
-                    torch.cuda.empty_cache()
-
-        return self._decode_predictions(probs, reject_score)
+                    elif self.device == "cuda":
+                        torch.cuda.empty_cache()
 
     def _decode_predictions(
         self, probs: NDArray[np.float32], reject_score: float
@@ -557,48 +555,18 @@ class SpeciesClassifier:
         if len(crops) == 1:
             return [self.classify(crops[0])]
 
-        cpu_tensors = [preprocess_for_dinov3(crop, self.image_size) for crop in crops]
         results: list[list[SpeciesCandidate]] = []
-
-        for start in range(0, len(cpu_tensors), max(1, max_batch)):
-            chunk = cpu_tensors[start : start + max(1, max_batch)]
-            batch_cpu = torch.cat(chunk, dim=0)
-            tensors: dict[str, object] = {}
-            probs_batch: NDArray[np.float32] | None = None
-            reject_batch: NDArray[np.float32] | None = None
-            with self._infer_lock:
-                try:
-                    x = batch_cpu.to(self.device).to(self._dtype)
-                    tensors["x"] = x
-
-                    feat = self._model.forward_features(x).float()
-                    tensors["feat"] = feat
-                    species_logits = self._model.species_head(feat)
-                    reject_feat = feat.detach() if self._model.reject_detach_features else feat
-                    reject_logits = self._model.reject_head(reject_feat).squeeze(1)
-                    tensors["species_logits"] = species_logits
-                    tensors["reject_logits"] = reject_logits
-
-                    probs_t = torch.softmax(species_logits.float(), dim=1)
-                    tensors["probs_t"] = probs_t
-                    probs_batch = probs_t.cpu().numpy()
-                    reject_batch = torch.sigmoid(reject_logits.float()).cpu().numpy()
-                finally:
-                    tensors.clear()
-                    infer_count = getattr(self, "_infer_count", 0) + len(chunk)
-                    self._infer_count = infer_count
-                    if self.device == "mps" and infer_count % _MPS_EMPTY_CACHE_INTERVAL == 0:
-                        torch.mps.empty_cache()
-                    elif self.device == "cuda" and infer_count % _MPS_EMPTY_CACHE_INTERVAL == 0:
-                        torch.cuda.empty_cache()
-
-            if probs_batch is None or reject_batch is None:
-                results.extend([] for _ in chunk)
-                continue
+        batch_size = max(1, max_batch)
+        for start in range(0, len(crops), batch_size):
+            # Limit CPU preprocessing as well as GPU inference to a single
+            # batch. A flock can contain hundreds of detections.
+            chunk = crops[start : start + batch_size]
+            batch_cpu = torch.cat(
+                [preprocess_for_dinov3(crop, self.image_size) for crop in chunk], dim=0
+            )
+            probs, reject_scores = self._predict_batch(batch_cpu)
             for idx in range(len(chunk)):
-                results.append(
-                    self._decode_predictions(probs_batch[idx], float(reject_batch[idx]))
-                )
+                results.append(self._decode_predictions(probs[idx], float(reject_scores[idx])))
         return results
 
     @property

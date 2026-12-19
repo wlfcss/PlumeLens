@@ -14,13 +14,20 @@ import json
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from types import EllipsisType
 
 import structlog
 
 from engine.core.database import Database
 from engine.pipeline.models import PipelineResult
 from engine.services import archive_cache
-from engine.services.photo_input import SourceChangedError, StalePhotoInputError, source_fingerprint
+from engine.services.photo_input import (
+    SourceChangedError,
+    StalePhotoInputError,
+    input_fingerprint_baseline,
+    source_fingerprint,
+)
+from engine.services.queue import Task, require_current_claim
 
 logger = structlog.stdlib.get_logger()
 
@@ -83,20 +90,29 @@ async def store_result(
     result: PipelineResult,
     *,
     expected_input_revision: int | None = None,
+    expected_input_hash: str | None | EllipsisType = ...,
     source_path: str | None = None,
     source_hash: str | None = None,
     fingerprint: str | None = None,
+    claim: Task | None = None,
 ) -> str:
     """Publish under transaction ownership and reject obsolete in-flight results."""
     async with db.transaction() as conn:
+        if claim is not None:
+            await require_current_claim(db, claim)
         async with conn.execute(
-            "SELECT input_revision,file_hash,file_path,companion_path FROM photos WHERE id=?",
+            "SELECT id,input_revision,input_needs_scan,file_hash,file_path,companion_path,"
+            "scan_fingerprint FROM photos WHERE id=?",
             (photo_id,),
         ) as cur:
             photo = await cur.fetchone()
-        if photo is None or (
-            expected_input_revision is not None
-            and int(photo["input_revision"]) != expected_input_revision
+        if (
+            photo is None
+            or (
+                expected_input_revision is not None
+                and int(photo["input_revision"]) != expected_input_revision
+            )
+            or (expected_input_hash is not ... and photo["file_hash"] != expected_input_hash)
         ):
             raise StalePhotoInputError(f"Photo input changed before publication: {photo_id}")
         if fingerprint is not None:
@@ -121,6 +137,20 @@ async def store_result(
                 photo_id, int(photo["input_revision"]), "Primary source SHA-256 changed"
             )
         revision = int(photo["input_revision"])
+        if fingerprint is not None and expected_input_hash is not ...:
+            if photo["input_needs_scan"]:
+                raise StalePhotoInputError(f"Photo requires a rescan: {photo_id}")
+            baseline, conflict = await input_fingerprint_baseline(conn, photo)
+            if conflict or (baseline is not None and baseline != fingerprint):
+                raise SourceChangedError(photo_id, revision, "Recorded source identity changed")
+            if photo["scan_fingerprint"] is None:
+                # Publish the verified pair and its result atomically, including
+                # when inference used the RAW or an existing cache entry.
+                await conn.execute(
+                    "UPDATE photos SET scan_fingerprint=? WHERE id=? AND input_revision=? "
+                    "AND file_hash IS ? AND scan_fingerprint IS NULL AND input_needs_scan=0",
+                    (fingerprint, photo_id, revision, expected_input_hash),
+                )
         quality = result.best.quality.combined if result.best is not None else None
         grade = result.best.grade.value if result.best is not None else None
         species = result.best.species if result.best is not None and result.best.species else None
@@ -209,12 +239,15 @@ async def list_input_history(db: Database, photo_id: str) -> list[dict]:
 
 async def list_versions(db: Database, photo_id: str) -> list[dict]:
     """Return all analysis versions for a photo (for history/diagnostics)."""
-    async with db.read_snapshot() as conn, conn.execute(
-        "SELECT id, pipeline_version, quality_score, grade, bird_count, "
-        "created_at, is_active FROM analysis_results "
-        "WHERE photo_id = ? ORDER BY created_at DESC, rowid DESC",
-        (photo_id,),
-    ) as cur:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT id, pipeline_version, quality_score, grade, bird_count, "
+            "created_at, is_active FROM analysis_results "
+            "WHERE photo_id = ? ORDER BY created_at DESC, rowid DESC",
+            (photo_id,),
+        ) as cur,
+    ):
         rows = await cur.fetchall()
     return [
         {

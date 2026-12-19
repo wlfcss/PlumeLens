@@ -50,7 +50,7 @@ class _LoggingState:
     device_id: str | None = None
     session_id: str | None = None
     file_logging_enabled: bool = False
-    crash_hook_installed: bool = False
+    crash_hook: object | None = None
 
 
 _state = _LoggingState()
@@ -62,7 +62,7 @@ _SENSITIVE_KEY_RE = re.compile(
 )
 _PHOTO_EXTS = (
     "cr2|cr3|nef|nrw|arw|srf|sr2|orf|rw2|pef|dng|raf|srw|3fr|iiq|"
-    "jpg|jpeg|png|webp|tif|tiff|heic|heif|avif"
+    "jpg|jpeg|png|webp|tif|tiff|heic|heif|avif|xmp|raw"
 )
 _PATH_PREFIX = r"(?:[A-Za-z]:(?:\\\\|\\|/)|/(?:Users|home|Volumes|mnt|media|private|var|tmp)/)"
 _PATH_SEG = r"[^/\\\s\"'\]\)}>,;]+(?: [^/\\\s\"'\]\)}>,;]+){0,2}"
@@ -149,6 +149,23 @@ def redact_text(value: str, device_id: str | None = None) -> str:
     return out
 
 
+_PRIVATE_FIELD = re.compile(
+    r"(?:^|[_-])(?:lat|lon|lng|latitude|longitude|gps|location|coordinates|dir|directory|"
+    r"path|paths|filename|file_name|folder|root)$",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_field(key: str, value: object, depth: int) -> object:
+    if _SENSITIVE_KEY_RE.search(key):
+        return "[REDACTED]"
+    if _PRIVATE_FIELD.search(key) and value is not None:
+        if isinstance(value, str | Path) and re.search(rf"\.(?:{_PHOTO_EXTS})$", str(value), re.I):
+            return f"<photo>/{anonymize_filename(str(value))}"
+        return "[REDACTED]"
+    return _sanitize_value(value, depth)
+
+
 def _sanitize_value(value: object, depth: int = 0) -> object:
     if value is None or isinstance(value, (bool, int, float)):
         return value
@@ -163,10 +180,7 @@ def _sanitize_value(value: object, depth: int = 0) -> object:
         out: dict[str, object] = {}
         for k, v in mapping.items():
             key_str = str(k)
-            if _SENSITIVE_KEY_RE.search(key_str):
-                out[key_str] = "[REDACTED]"
-            else:
-                out[key_str] = _sanitize_value(v, depth + 1)
+            out[key_str] = _sanitize_field(key_str, v, depth + 1)
         return out
     if isinstance(value, (list, tuple)):
         seq = cast(list[object] | tuple[object, ...], value)
@@ -194,17 +208,24 @@ def _redact_event_dict(
 ) -> structlog.types.EventDict:
     """Structlog processor: redact secrets and anonymize photo paths before formatting."""
     for key in list(event_dict.keys()):
-        if key in {"timestamp", "level", "logger", "device_id", "session_id", "request_id"}:
+        if key in {
+            "_record",
+            "_from_structlog",
+            "timestamp",
+            "level",
+            "logger",
+            "device_id",
+            "session_id",
+            "request_id",
+        }:
             continue
-        if _SENSITIVE_KEY_RE.search(key):
-            event_dict[key] = "[REDACTED]"
-        else:
-            event_dict[key] = _sanitize_value(event_dict[key], 0)
+        event_dict[key] = _sanitize_field(key, event_dict[key], 0)
     return event_dict
 
 
 def _make_json_formatter() -> structlog.stdlib.ProcessorFormatter:
     return structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=[structlog.processors.format_exc_info, _redact_event_dict],
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
             structlog.processors.JSONRenderer(ensure_ascii=False),
@@ -278,6 +299,7 @@ def setup_logging(
             structlog.stdlib.add_logger_name,
             structlog.processors.TimeStamper(fmt="iso"),
             structlog.processors.StackInfoRenderer(),
+            structlog.processors.format_exc_info,
             _redact_event_dict,
         ]
 
@@ -292,6 +314,7 @@ def setup_logging(
         )
 
         console_formatter = structlog.stdlib.ProcessorFormatter(
+            foreign_pre_chain=[structlog.processors.format_exc_info, _redact_event_dict],
             processors=[
                 structlog.stdlib.ProcessorFormatter.remove_processors_meta,
                 structlog.dev.ConsoleRenderer(),
@@ -374,9 +397,8 @@ def get_logging_state() -> dict[str, Any]:
 
 def _install_crash_hook() -> None:
     """Capture uncaught exceptions to crash/engine-{ts}.txt when logging is enabled."""
-    if _state.crash_hook_installed:
+    if sys.excepthook is _state.crash_hook:
         return
-    _state.crash_hook_installed = True
     previous_hook = sys.excepthook
 
     def _crash_handler(
@@ -413,4 +435,5 @@ def _install_crash_hook() -> None:
                 pass
         previous_hook(exc_type, exc_value, exc_tb)
 
+    _state.crash_hook = _crash_handler
     sys.excepthook = _crash_handler

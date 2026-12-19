@@ -90,6 +90,30 @@ class TestGenerateThumbnails:
 
 
 class TestEnsureThumbnailsForPhoto:
+    async def test_legacy_decode_rejects_different_published_stamp(
+        self, db_with_photos: tuple[Database, Path], monkeypatch
+    ) -> None:
+        from engine.services import thumbnail
+        from engine.services.photo_input import source_fingerprint
+
+        db, cache = db_with_photos
+
+        async def publish_other_stamp(source, photo_id, cache_root):
+            paths = await generate_thumbnails(source, photo_id, cache_root)
+            async with db.transaction() as conn:
+                await conn.execute(
+                    "UPDATE photos SET scan_fingerprint=? WHERE id=?",
+                    (source_fingerprint(source.with_name("p1.jpg")), photo_id),
+                )
+            return paths
+
+        monkeypatch.setattr(thumbnail, "generate_thumbnails", publish_other_stamp)
+        assert await ensure_thumbnails_for_photo(db, "photo-0", cache) is None
+        async with db.conn.execute(
+            "SELECT thumb_grid,thumb_preview FROM photos WHERE id='photo-0'"
+        ) as cur:
+            assert tuple(await cur.fetchone()) == (None, None)
+
     async def test_builds_and_updates_photos_table(
         self,
         db_with_photos: tuple[Database, Path],
@@ -226,3 +250,34 @@ class TestBatchGenerate:
             assert final_event["payload"]["built"] == 3
         finally:
             unsubscribe_library_events("lib-1", queue)
+
+
+@pytest.mark.parametrize("shape", [(1, 3000), (3000, 1)])
+async def test_extremely_narrow_images_keep_one_pixel(shape, tmp_path):
+    source = tmp_path / "thin.jpg"
+    Image.new("RGB", shape, color="red").save(source)
+    paths = await generate_thumbnails(source, "thin", tmp_path / "cache")
+    with Image.open(paths.grid) as grid:
+        assert sorted(grid.size) == [1, GRID_LONG_EDGE]
+
+
+def test_cleanup_visits_each_cache_directory_once_and_preserves_other_photos(tmp_path, monkeypatch):
+    from engine.services.thumbnail import delete_thumbnails_for_photos
+
+    for kind in ("grid", "preview"):
+        folder = tmp_path / kind
+        folder.mkdir()
+        for name in ("a.jpg", "b-r1.jpg", "a-r32.jpg", "b-random.jpg", "ab-r2.jpg"):
+            (folder / name).write_bytes(b"fixture")
+    passes = []
+    glob = Path.glob
+
+    def counted_glob(folder, *args, **kwargs):
+        passes.append(folder)
+        return glob(folder, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "glob", counted_glob)
+    assert delete_thumbnails_for_photos(iter(["a", "b"]), tmp_path) == 6
+    assert len(passes) <= 2
+    for kind in ("grid", "preview"):
+        assert {p.name for p in (tmp_path / kind).iterdir()} == {"b-random.jpg", "ab-r2.jpg"}

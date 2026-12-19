@@ -13,8 +13,8 @@ router = APIRouter(prefix="/geocoding", tags=["geocoding"])
 
 class ReverseGeocodeResponse(BaseModel):
     display_name: str | None  # 人类可读地址,所有 provider 都失败时为 None
-    source: str | None        # provider 标识(amap/baidu/tencent/nominatim/offline),
-                              # null 时跟 display_name 一起 null
+    source: str | None  # provider 标识(amap/baidu/tencent/nominatim/offline),
+    # null 时跟 display_name 一起 null
     lat: float
     lon: float
 
@@ -28,4 +28,7 @@ async def reverse_geocode(
     result = await reverse(lat, lon, lang)
     if result is None:
         return ReverseGeocodeResponse(display_name=None, source=None, lat=lat, lon=lon)
-    return ReverseGeocodeResponse(**result)
+    # Cache entries share a rounded address, not the coordinates of the first photo.
+    return ReverseGeocodeResponse(
+        display_name=result["display_name"], source=result["source"], lat=lat, lon=lon
+    )

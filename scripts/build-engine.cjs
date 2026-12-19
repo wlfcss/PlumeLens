@@ -6,6 +6,7 @@
  * explicit so a fresh DMG cannot accidentally contain an old backend.
  */
 const { execFileSync } = require('child_process')
+const { createHash } = require('node:crypto')
 const fs = require('fs')
 const path = require('path')
 
@@ -40,7 +41,9 @@ function sourceFiles() {
       /\.(npz|json|parquet)$/i.test(file),
     ),
     specFile,
+    __filename,
     path.join(repoRoot, 'scripts', 'windows_runtime_policy.py'),
+    path.join(repoRoot, 'scripts', 'setup-windows-amd.ps1'),
     path.join(repoRoot, 'pyproject.toml'),
     path.join(repoRoot, 'uv.lock'),
   ].filter((file) => fs.existsSync(file))
@@ -50,9 +53,7 @@ function currentPythonVersion() {
   try {
     const out = execFileSync(
       process.env.PLUMELENS_PYTHON || 'uv',
-      process.env.PLUMELENS_PYTHON
-        ? ['--version']
-        : ['run', 'python', '--version'],
+      process.env.PLUMELENS_PYTHON ? ['--version'] : ['run', 'python', '--version'],
       { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
     )
     return out.trim()
@@ -70,24 +71,37 @@ function readBuildStamp() {
   }
 }
 
-function writeBuildStamp(pythonVersion) {
-  try {
-    fs.writeFileSync(
-      stampFile,
-      JSON.stringify({ pythonVersion, builtAt: new Date().toISOString() }, null, 2),
-      'utf8',
-    )
-  } catch {
-    /* non-critical stamp failure */
+function buildFingerprint() {
+  // Deletions, preserved mtimes and switching to the AMD venv can all leave
+  // the newest source timestamp older than a stale executable.
+  const hash = createHash('sha256')
+  hash.update(
+    JSON.stringify([
+      process.platform,
+      process.arch,
+      process.env.PLUMELENS_PYTHON,
+      process.env.GPU_TARGET,
+    ]),
+  )
+  for (const file of sourceFiles().sort()) {
+    const digest = createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+    hash.update(JSON.stringify([path.relative(repoRoot, file), digest]))
   }
+  return hash.digest('hex')
 }
 
-function latestSourceMtime() {
-  return Math.max(...sourceFiles().map((file) => fs.statSync(file).mtimeMs))
+function hasFrozenRuntime() {
+  return (
+    fs.existsSync(engineBin) &&
+    fs.statSync(engineBin).size > 0 &&
+    fs.existsSync(path.join(path.dirname(engineBin), '_internal'))
+  )
 }
 
-function buildEngine() {
+function buildEngine(fingerprint, pythonVersion) {
   console.log('[build-engine] rebuilding PyInstaller backend...')
+  // A failed COLLECT must never leave the previous stamp on a partial runtime.
+  fs.rmSync(stampFile, { force: true })
   execFileSync(
     process.env.PLUMELENS_PYTHON || 'uv',
     process.env.PLUMELENS_PYTHON
@@ -98,27 +112,29 @@ function buildEngine() {
       stdio: 'inherit',
     },
   )
-  if (!fs.existsSync(engineBin)) {
+  if (!hasFrozenRuntime()) {
     throw new Error(`PyInstaller did not create ${engineBin}`)
   }
-  writeBuildStamp(currentPythonVersion())
+  if (buildFingerprint() !== fingerprint) {
+    throw new Error('Backend sources changed during freezing. Run the build again.')
+  }
+  fs.writeFileSync(
+    stampFile,
+    JSON.stringify({ fingerprint, pythonVersion, builtAt: new Date().toISOString() }, null, 2),
+    'utf8',
+  )
   console.log('[build-engine] ready:', engineBin)
 }
 
 function ensureEngineFresh() {
   const force = process.env.PLUMELENS_FORCE_ENGINE_BUILD === '1'
-  const latest = latestSourceMtime()
-  const current = fs.existsSync(engineBin) ? fs.statSync(engineBin).mtimeMs : 0
+  const fingerprint = buildFingerprint()
   const stamp = readBuildStamp()
   const pyVer = currentPythonVersion()
-  const pythonChanged = Boolean(stamp?.pythonVersion && pyVer && stamp.pythonVersion !== pyVer)
-  if (force || current < latest || pythonChanged) {
-    if (pythonChanged) {
-      console.log(
-        `[build-engine] Python version changed (${stamp.pythonVersion} -> ${pyVer}), rebuilding...`,
-      )
-    }
-    buildEngine()
+  // Windows CI removes the AMD SDK after freezing, before beforePack runs.
+  const pythonChanged = pyVer && stamp?.pythonVersion !== pyVer
+  if (force || !hasFrozenRuntime() || stamp?.fingerprint !== fingerprint || pythonChanged) {
+    buildEngine(fingerprint, pyVer)
     return
   }
   console.log('[build-engine] frozen backend is up to date')

@@ -11,7 +11,12 @@ import pytest
 from engine.api.schemas.selection import SelectionQueryRequest
 from engine.core.database import Database
 from engine.main import create_app
-from engine.services.decisions import Decision, set_decision, set_species_override
+from engine.services.decisions import (
+    Decision,
+    list_species_overrides,
+    set_decision,
+    set_species_override,
+)
 from engine.services.selection import SelectionRevisionConflict, freeze_selection, query_selection
 from httpx import ASGITransport, AsyncClient
 
@@ -675,6 +680,447 @@ async def test_selection_stays_on_the_requested_detail_revision(selection_client
     expired = await client.post(selection_url, params={"projection_revision": revision}, json=body)
     assert expired.status_code == 409
     assert expired.json() == {"detail": "Selection snapshot expired"}
+
+
+@pytest.mark.parametrize("view", ["summary", "full"])
+async def test_pinned_batch_checks_requested_rows_against_selection(selection_client, view):
+    client, db, tmp = selection_client
+    detail = (await client.get("/library/folder?view=summary&include_selection_snapshot=1")).json()
+    url = f"/library/folder/photos/batch?projection_revision={detail['projection_revision']}"
+    body = {"photo_ids": ["p2", "p1", "p2"], "view": view}
+    async with db.transaction() as conn:
+        await conn.execute("UPDATE photos SET city='Updated' WHERE id='p2'")
+    batch = await client.post(url, json=body)
+    assert batch.status_code == 200
+    assert [row["id"] for row in batch.json()["photos"]] == ["p2", "p1"]
+    assert batch.json()["photos"][0]["city"] == "Updated"
+
+    await set_decision(db, "p1", Decision.REJECT)
+    assert (await client.post(url, json=body)).status_code == 409
+    assert (await client.post(url, json={"photo_ids": ["p2"]})).status_code == 200
+    await seed_photo(db, tmp, "new", "select", [bird(KING)])
+    assert (await client.post(url, json={"photo_ids": ["new"]})).status_code == 409
+    async with db.transaction() as conn:
+        await conn.execute("DELETE FROM photos WHERE id='p2'")
+    assert (await client.post(url, json={"photo_ids": ["p2"]})).status_code == 409
+
+
+async def test_replaced_input_does_not_inherit_failure_or_species(selection_client):
+    client, db, _tmp = selection_client
+    await set_decision(db, "p10", Decision.USABLE)
+    async with db.transaction() as conn:
+        await conn.execute("UPDATE task_queue SET error_message='broken data stream'")
+        await conn.execute("UPDATE photos SET input_revision=1 WHERE id='p10'")
+    review = (await client.get("/library/photo/p10/review")).json()["photo"]
+    assert review["analysis_status"] == "pending"
+    assert review["analysis_error"] is None and review["analysis_error_code"] is None
+    assert review["decision"] == "usable"
+    result = await query_selection(db, "folder", SelectionQueryRequest())
+    assert result.pending_count == 1 and result.failed_count == 0
+    assert "p10" in result.matched_photo_ids
+
+
+async def test_rejected_detection_cannot_leak_denormalized_species(selection_client):
+    client, db, _tmp = selection_client
+    async with db.transaction() as conn:
+        await conn.execute("UPDATE analysis_results SET species='旧鸟种' WHERE photo_id='p8'")
+    row = (await client.get("/library/photo/p8/review")).json()["photo"]
+    assert row["species_source"] == "none"
+    assert row["species"] is None and row["best_detection"]["species"] is None
+    result = await query_selection(db, "folder", SelectionQueryRequest(photo_query="旧鸟种"))
+    assert result.matched_photo_ids == []
+
+
+async def test_overlapping_detections_keep_separate_manual_species(selection_client):
+    client, db, tmp = selection_client
+    first, second = bird(KING), bird(KING, index=1, flying=True)
+    second["bbox"].update(x1=40, x2=120)  # IoU = 1/3, a valid match for either bird.
+    await seed_photo(db, tmp, "overlap", "select", [first, second])
+    route = "/decisions/photo/overlap/species"
+    review = "/library/photo/overlap/review"
+
+    async def identities():
+        photo = (await client.get(review)).json()["photo"]
+        return [(d["species_latin"], d["manual_species"]) for d in photo["detections"]]
+
+    body = {"canonical_sci": EGRET[4:], "bbox": second["bbox"]}
+    assert (await client.put(f"{route}/1", json=body)).status_code == 200
+    assert await identities() == [(KING[4:], False), (EGRET[4:], True)]
+    query = SelectionQueryRequest(species_keys=[EGRET], only_flying=True, photo_query="overlap")
+    assert (await query_selection(db, "folder", query)).matched_photo_ids == ["overlap"]
+    other = {"canonical_sci": "Ardea alba", "bbox": first["bbox"]}
+    assert (await client.put(f"{route}/0", json=other)).status_code == 200
+    assert await identities() == [("Ardea alba", True), (EGRET[4:], True)]
+    async with db.transaction() as conn:
+        await conn.execute(
+            "UPDATE analysis_results SET result_json=? WHERE photo_id='overlap'",
+            (json.dumps({"detections": [second, first]}),),
+        )
+    assert await identities() == [(EGRET[4:], True), ("Ardea alba", True)]
+    clear = {"canonical_sci": None, "bbox": first["bbox"]}
+    assert (await client.put(f"{route}/1", json=clear)).status_code == 200
+    assert await identities() == [(EGRET[4:], True), (KING[4:], False)]
+    assert (await client.put(f"{route}/1", json=clear)).status_code == 200
+    assert await identities() == [(EGRET[4:], True), (KING[4:], False)]
+
+
+@pytest.mark.parametrize("edit_first", [False, True])
+async def test_shifted_overlapping_birds_keep_their_own_overrides(selection_client, edit_first):
+    client, db, tmp = selection_client
+    birds = [bird(KING), bird(KING, index=1)]
+    for detection, x in zip(birds, [30, 90], strict=True):
+        detection["bbox"].update(x1=x, x2=x + 100)
+    await seed_photo(db, tmp, "shift", "select", birds)
+    route = "/decisions/photo/shift/species"
+
+    async def write(index, species):
+        body = {"canonical_sci": species, "bbox": birds[index]["bbox"], "input_revision": 0}
+        assert (await client.put(f"{route}/{index}", json=body)).status_code == 200
+
+    async def identities():
+        review = (await client.get("/library/photo/shift/review")).json()["photo"]
+        return [(d["species_latin"], d["manual_species"]) for d in review["detections"]]
+
+    await write(0, "Ardea alba")
+    await write(1, EGRET[4:])
+    for detection, x in zip(birds, [0, 55], strict=True):
+        detection["bbox"].update(x1=x, x2=x + 100)
+    async with db.transaction() as conn:
+        await conn.execute(
+            "UPDATE analysis_results SET result_json=? WHERE photo_id='shift'",
+            (json.dumps({"detections": birds}),),
+        )
+    assert await identities() == [("Ardea alba", True), (EGRET[4:], True)]
+    if edit_first:
+        await write(1, "Ardea cinerea")
+        assert await identities() == [("Ardea alba", True), ("Ardea cinerea", True)]
+    await write(1, None)
+    assert await identities() == [("Ardea alba", True), (KING[4:], False)]
+    await write(1, None)
+    assert await identities() == [("Ardea alba", True), (KING[4:], False)]
+
+
+@pytest.mark.parametrize("old_x", [50, 60])
+@pytest.mark.parametrize("edit_before_clear", [False, True])
+async def test_a_hidden_override_cannot_displace_or_replace_a_reviewed_bird(
+    selection_client, old_x, edit_before_clear
+):
+    client, db, tmp = selection_client
+    route = "/decisions/photo/crowded/species"
+    birds = [bird(KING), bird(KING, index=1)]
+
+    def move(positions):
+        for detection, (x, y) in zip(birds, positions, strict=True):
+            detection["bbox"].update(x1=x, y1=y, x2=x + 100, y2=y + 100)
+        return [d["bbox"].copy() for d in birds]
+
+    async def reanalyze():
+        async with db.transaction() as conn:
+            await conn.execute(
+                "UPDATE analysis_results SET result_json=? WHERE photo_id='crowded'",
+                (json.dumps({"detections": birds}),),
+            )
+
+    async def manual_names():
+        row = (await client.get("/library/photo/crowded/review")).json()["photo"]
+        return [d["species_latin"] if d["manual_species"] else None for d in row["detections"]]
+
+    original = [(old_x, 0), (60, 48)]
+    old_boxes = move(original)
+    await seed_photo(db, tmp, "crowded", "select", birds)
+    for index, name in enumerate(["Ardea alba", "Ardea cinerea"]):
+        response = await client.put(
+            f"{route}/{index}", json={"bbox": old_boxes[index], "canonical_sci": name}
+        )
+        assert response.status_code == 200
+    assert await manual_names() == ["Ardea alba", "Ardea cinerea"]
+    boxes = move([(60, 0), (110, 0)])
+    await reanalyze()
+    assert await manual_names() == ["Ardea alba", None]
+    body = {"bbox": boxes[0], "canonical_sci": None, "input_revision": 0}
+    if old_x == 60:
+        stale = await client.put(f"{route}/0", json=body | {"reviewed_boxes": old_boxes})
+        assert stale.status_code == 409
+        assert await manual_names() == ["Ardea alba", None]
+    if edit_before_clear:
+        result = await client.put(f"{route}/0", json=body | {"canonical_sci": EGRET[4:]})
+        assert result.status_code == 200
+        assert await manual_names() == [EGRET[4:], None]
+    for _ in range(2):
+        assert (await client.put(f"{route}/0", json=body)).status_code == 200
+        assert await manual_names() == [None, None]
+        await db.close()
+        await db.connect()
+        assert await manual_names() == [None, None]
+    move(original)
+    await reanalyze()
+    assert await manual_names() == [None, "Ardea cinerea"]
+    async with db.transaction() as conn:
+        await conn.execute("DELETE FROM photos WHERE id='crowded'")
+        async with conn.execute("SELECT * FROM photo_species_override_exclusions") as cur:
+            assert not await cur.fetchall()
+
+
+@pytest.mark.parametrize(
+    ("original", "singletons"), [([0, 45, 90], [0, 90]), ([0, 80, 160], [28, 132])]
+)
+async def test_hidden_override_survives_clears_in_multiple_layouts(
+    selection_client, original, singletons
+):
+    client, db, tmp = selection_client
+    route = "/decisions/photo/trio/species"
+
+    def detections(xs):
+        birds = [bird(KING, index=i) for i in range(len(xs))]
+        for detection, x in zip(birds, xs, strict=True):
+            detection["bbox"].update(x1=x, x2=x + 100, y2=100)
+        return birds
+
+    async def reanalyze(xs):
+        async with db.transaction() as conn:
+            await conn.execute(
+                "UPDATE analysis_results SET result_json=?,bird_count=? WHERE photo_id='trio'",
+                (json.dumps({"detections": detections(xs)}), len(xs)),
+            )
+
+    async def manual_names():
+        row = (await client.get("/library/photo/trio/review")).json()["photo"]
+        return [d["species_latin"] if d["manual_species"] else None for d in row["detections"]]
+
+    async def write(xs, index, name):
+        boxes = [d["bbox"] for d in detections(xs)]
+        body = {"canonical_sci": name, "bbox": boxes[index], "reviewed_boxes": boxes}
+        response = await client.put(f"{route}/{index}", json=body)
+        assert response.status_code == 200, response.text
+
+    await seed_photo(db, tmp, "trio", "select", detections(original))
+    for i, name in enumerate(["A", "B", "C"]):
+        await write(original, i, name)
+    assert await manual_names() == ["A", "B", "C"]
+    for x, name in zip(singletons, ["A", "C"], strict=True):
+        await reanalyze([x])
+        assert await manual_names() == [name]
+        await write([x], 0, None)
+        assert await manual_names() == [None]
+
+    await db.close()
+    await db.connect()
+    for x in singletons:
+        await reanalyze([x])
+        assert await manual_names() == [None]
+        await write([x], 0, None)
+        assert await manual_names() == [None]
+    assert len((await list_species_overrides(db, "folder"))["trio"]) == 1
+    await reanalyze(original)
+    assert await manual_names() == [None, "B", None]
+    await write(original, 1, "B2")
+    for x in singletons:
+        await reanalyze([x])
+        assert await manual_names() == [None]
+    await reanalyze(original)
+    assert await manual_names() == [None, "B2", None]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"y1": 10, "x2": 80, "y2": 90},
+        {"x1": 30, "y1": 10, "x2": 30, "y2": 90},
+        {"x1": 30, "y1": None, "x2": 80, "y2": 90},
+    ],
+)
+async def test_invalid_neighbor_uses_same_placeholder_for_review_and_write(
+    selection_client, invalid
+):
+    client, db, tmp = selection_client
+    birds = [bird(KING) | {"bbox": invalid}, bird(KING, index=1)]
+    await seed_photo(db, tmp, "mixed", "select", birds)
+    review = "/library/photo/mixed/review"
+    route = "/decisions/photo/mixed/species"
+    row = (await client.get(review)).json()["photo"]
+    boxes = [d["bbox"] for d in row["detections"]]
+    assert [boxes[0][k] for k in ("x1", "y1", "x2", "y2")] == [0, 0, 0, 0]
+    body = {"canonical_sci": EGRET[4:], "reviewed_boxes": boxes, "input_revision": 0}
+    for bbox in (boxes[0], None):
+        assert (await client.put(f"{route}/0", json=body | {"bbox": bbox})).status_code == 409
+    assert (await client.put(f"{route}/1", json=body | {"bbox": boxes[1]})).status_code == 200
+    saved = (await client.get(review)).json()["photo"]["detections"]
+    assert [d["manual_species"] for d in saved] == [False, True]
+    assert saved[1]["species_latin"] == EGRET[4:]
+
+
+async def test_clear_legacy_override_with_review_placeholder(selection_client):
+    client, db, tmp = selection_client
+    detection = bird(KING)
+    del detection["bbox"]
+    await seed_photo(db, tmp, "legacy", "select", [detection])
+    await set_species_override(
+        db, "legacy", 0, {"canonical_sci": EGRET[4:], "canonical_zh": None, "canonical_en": None}
+    )
+    review = "/library/photo/legacy/review"
+    row = (await client.get(review)).json()["photo"]["detections"][0]
+    assert row["manual_species"]
+    bbox = {key: row["bbox"][key] for key in ("x1", "y1", "x2", "y2")}
+    assert all(value == 0 for value in bbox.values())
+    url = "/decisions/photo/legacy/species/0"
+    body = {"canonical_sci": None, "bbox": bbox}
+    assert (await client.put(url, json=body)).status_code == 409
+    assert (await client.put(url, json=body | {"input_revision": 1})).status_code == 409
+    body["input_revision"] = 0
+    assert (await client.put(url, json=body | {"canonical_sci": "Ardea alba"})).status_code == 409
+    assert (await client.put("/decisions/photo/legacy/species/1", json=body)).status_code == 409
+    assert (await client.put(url, json=body)).status_code == 200
+    assert not (await client.get(review)).json()["photo"]["detections"][0]["manual_species"]
+    assert (await client.put(url, json=body)).status_code == 409
+
+
+async def test_placeholder_cannot_clear_boxed_or_stale_overrides(selection_client):
+    client, db, _tmp = selection_client
+    url = "/decisions/photo/p1/species/0"
+    body = {"canonical_sci": EGRET[4:], "bbox": bird(KING)["bbox"], "input_revision": 0}
+    assert (await client.put(url, json=body)).status_code == 200
+    clear = {"canonical_sci": None, "bbox": dict.fromkeys(body["bbox"], 0), "input_revision": 0}
+    assert (await client.put(url, json=clear)).status_code == 409
+    detection = bird(KING)
+    del detection["bbox"]
+    async with db.transaction() as conn:
+        await conn.execute(
+            "UPDATE analysis_results SET result_json=? WHERE photo_id='p1'",
+            (json.dumps({"detections": [detection]}),),
+        )
+    assert (await client.put(url, json=clear)).status_code == 409
+    async with db.transaction() as conn:
+        await conn.execute(
+            "UPDATE photo_species_overrides SET bbox_x1=NULL, bbox_y1=NULL, bbox_x2=NULL, "
+            "bbox_y2=NULL, input_revision=1 WHERE photo_id='p1'"
+        )
+    assert (await client.put(url, json=clear)).status_code == 409
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT canonical_sci FROM photo_species_overrides WHERE photo_id='p1'"
+        ) as cur,
+    ):
+        assert [row[0] for row in await cur.fetchall()] == [EGRET[4:]]
+
+
+async def test_species_write_rejects_stale_detection_and_input(selection_client):
+    client, db, _tmp = selection_client
+    url = "/decisions/photo/p6/species/0"
+    body = {"canonical_sci": "Ardea alba", "bbox": bird(KING)["bbox"], "input_revision": 0}
+    assert (await client.put(url, json=body)).status_code == 200
+    stale = body | {"canonical_sci": None, "bbox": bird(KING, index=1)["bbox"]}
+    assert (await client.put(url, json=stale)).status_code == 409
+    async with db.transaction() as conn:
+        await conn.execute("UPDATE photos SET input_revision=1 WHERE id='p6'")
+    assert (await client.put(url, json=body)).status_code == 409
+    async with db.transaction() as conn:
+        await conn.execute("UPDATE analysis_results SET input_revision=1 WHERE photo_id='p6'")
+    assert (await client.put(url, json=body)).status_code == 409
+    assert (await client.put(url, json=body | {"input_revision": 1})).status_code == 200
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT input_revision FROM photo_species_overrides WHERE photo_id='p6' ORDER BY 1"
+        ) as cur,
+    ):
+        assert [row[0] for row in await cur.fetchall()] == [0, 1]
+
+
+async def test_offset_without_limit_keeps_scene_context_but_never_pins_partial_library(
+    selection_client, monkeypatch
+):
+    from engine.api.routes import library
+
+    client, db, tmp = selection_client
+    for index in range(4):
+        await seed_photo(
+            db, tmp, f"z{index}", "select", [bird(KING, review=index == 3)], scene_id=8
+        )
+    original = (await client.get("/library/folder?view=summary")).json()
+    expected = original["photos"][-1]
+    assert expected["id"] == "z3" and expected["species_source"] == "group_consensus"
+    monkeypatch.setattr(library, "_SUMMARY_STREAM_THRESHOLD", 1)
+    url = "/library/folder?view=summary&include_selection_snapshot=1&offset=13"
+    for accept in ("application/json", "application/x-ndjson"):
+        response = await client.get(url, headers={"Accept": accept})
+        page = response.json()
+        assert page["photos"] == [expected]
+        assert page["photo_total"] == 14 and page["photo_offset"] == 13
+        assert page["projection_revision"] is None and page["next_offset"] is None
+
+
+async def test_detail_counts_and_page_rows_share_sql_snapshot(selection_client, monkeypatch):
+    from engine.api.routes import library
+
+    client, db, _tmp = selection_client
+    sync_status = library._sync_library_path_status
+
+    async def delete_during_path_check(database, row):
+        async with db.transaction() as conn:
+            await conn.execute("DELETE FROM photos WHERE id='p9'")
+        return await sync_status(database, row)
+
+    monkeypatch.setattr(library, "_sync_library_path_status", delete_during_path_check)
+    page = (await client.get("/library/folder?limit=1&offset=9")).json()
+    assert page["next_offset"] is None
+    assert page["photo_total"] == 9 + len(page["photos"])
+    assert page["library"]["analyzed_count"] == page["photo_total"] - 1
+
+
+async def test_capture_time_preserves_iso_and_prevents_distant_scene_consensus(selection_client):
+    client, db, tmp = selection_client
+    for index, time in enumerate(
+        [
+            "2026-11-17T08:15:00Z",
+            "2026:11:17 08:01:00+00:00",
+            "0000:00:00 00:00:00",
+            "2026-11-17T08:00:02+00:00",
+        ]
+    ):
+        await seed_photo(
+            db, tmp, f"time{index}", "select", [bird(KING, review=index == 3)], scene_id=72
+        )
+        async with db.transaction() as conn:
+            await conn.execute(
+                "UPDATE photos SET file_mtime='2026-11-17T08:00:00Z', exif_json=? WHERE id=?",
+                (json.dumps({"DateTimeOriginal": time}), f"time{index}"),
+            )
+    rows = (await client.get("/library/folder")).json()["photos"]
+    times = [photo for photo in rows if photo["id"].startswith("time")]
+    assert times[0]["shot_at"] == "2026-11-17T08:15:00Z"
+    assert times[1]["shot_at"] == "2026-11-17T08:01:00+00:00"
+    assert times[2]["shot_at"] == "2026-11-17T08:00:00Z"
+    assert times[3]["species_source"] == "model_unconfirmed"
+    query = SelectionQueryRequest(photo_query="time", max_per_group=1)
+    preview = await query_selection(db, "folder", query)
+    assert preview.matched_photo_ids == ["time2"]
+    snapshot = await freeze_selection(db, "folder", query, preview.projection_revision)
+    assert snapshot.photo_ids == ("time2",)
+
+
+@pytest.mark.parametrize("accept", ["application/json", "application/x-ndjson"])
+async def test_late_projection_cannot_restore_deleted_library(
+    selection_client, monkeypatch, accept
+):
+    from engine.api.routes import library
+
+    client, db, _tmp = selection_client
+    cache = client._transport.app.state.selection_projections
+    monkeypatch.setattr(library, "_SUMMARY_STREAM_THRESHOLD", 1)
+
+    async def delete_after_read(database, summary):
+        async with db.transaction() as conn:
+            await conn.execute("DELETE FROM libraries WHERE id='folder'")
+        cache.discard_library("folder")
+        return summary.status
+
+    monkeypatch.setattr(library, "_sync_library_path_status", delete_after_read)
+    response = await client.get(
+        "/library/folder?view=summary&include_selection_snapshot=1", headers={"Accept": accept}
+    )
+    assert cache.latest("folder") is None
+    assert response.status_code == 409
 
 
 async def test_selection_reads_committed_state_while_writer_is_open(selection_client) -> None:

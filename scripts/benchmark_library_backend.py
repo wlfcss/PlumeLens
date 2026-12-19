@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT))
 
 from engine.core.config import settings  # noqa: E402
 from engine.core.database import Database  # noqa: E402
+from engine.pipeline.manager import _select_best_detection  # noqa: E402
 from engine.pipeline.models import (  # noqa: E402
     BirdAnalysis,
     BoundingBox,
@@ -309,10 +310,11 @@ async def _seed(data_dir: Path, total: int) -> dict[str, object]:
                 )
                 if index % 5 == 0:
                     continue
-                primary = _detection(index, width, height)
-                birds = [primary]
+                birds = [_detection(index, width, height)]
                 if index % 7 == 0:
                     birds.append(_detection(index, width, height, secondary=True))
+                primary = _select_best_detection(birds)
+                assert primary is not None
                 payload = PipelineResult(
                     photo_id=photo_id,
                     detections=birds,

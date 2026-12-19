@@ -1,10 +1,11 @@
 import React from 'react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import type { EngineSseBridgeEvent } from '@/env'
 import { useAnalysisProgress } from '@/hooks/use-analysis'
+import { useGeoCities, useGeoProvinces, useGeoSpots, useGeoSummary } from '@/hooks/use-archive-geo'
 import {
   LIBRARIES_KEY,
   LIBRARY_DETAIL_KEY,
@@ -28,7 +29,9 @@ const libraryPath = `/library/${libraryId}/events`
 let client: QueryClient
 
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'],
+  })
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
   vi.stubGlobal('plumelens', {
     engineSseSubscribe: (path: string, listener: (event: EngineSseBridgeEvent) => void) => {
@@ -81,6 +84,146 @@ function progress(overrides: Partial<AnalysisProgressEvent> = {}) {
 }
 
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
+
+const completedSummary = {
+  total_with_gps: 1,
+  resolved: 1,
+  pending: 0,
+  unresolved_count: 0,
+  photos_without_gps: 0,
+}
+
+it('refreshes every active map level when backfill finishes before the next province poll', async () => {
+  const read = vi
+    .spyOn(api, 'geoSummary')
+    .mockResolvedValueOnce({ ...completedSummary, resolved: 0, pending: 1 })
+    .mockResolvedValue(completedSummary)
+  const provinces = vi.spyOn(api, 'geoProvinces').mockResolvedValue([])
+  const cities = vi.spyOn(api, 'geoCities').mockResolvedValue([])
+  const spots = vi.spyOn(api, 'geoSpots').mockResolvedValue([])
+  renderHook(
+    () => {
+      const summary = useGeoSummary()
+      useGeoProvinces(summary.data?.pending)
+      useGeoCities('上海市')
+      useGeoSpots('上海市', '浦东新区')
+    },
+    { wrapper: Wrapper },
+  )
+  await advance(1)
+  await advance(5001)
+  expect(read).toHaveBeenCalledTimes(2)
+  for (const query of [provinces, cities, spots]) expect(query).toHaveBeenCalledTimes(2)
+  await advance(15000)
+  for (const query of [read, provinces, cities, spots]) expect(query).toHaveBeenCalledTimes(2)
+})
+
+it.each([
+  { cached: false, firstDone: false },
+  { cached: true, firstDone: false },
+  { cached: false, firstDone: true },
+  { cached: true, firstDone: true },
+])(
+  'ignores late map responses after backfill stops (cached=$cached, firstDone=$firstDone)',
+  async ({ cached, firstDone }) => {
+    const read = vi.spyOn(api, 'geoSummary').mockResolvedValue(completedSummary)
+    if (!firstDone) read.mockResolvedValueOnce({ ...completedSummary, resolved: 0, pending: 1 })
+    const slow = Promise.withResolvers<[]>()
+    const counts = { photo_count: 1, species_count: 1 }
+    const provinces = vi
+      .spyOn(api, 'geoProvinces')
+      .mockReturnValueOnce(slow.promise)
+      .mockResolvedValue([{ ...counts, province: '上海市' }])
+    vi.spyOn(api, 'geoCities')
+      .mockReturnValueOnce(slow.promise)
+      .mockResolvedValue([{ ...counts, city: '浦东新区' }])
+    vi.spyOn(api, 'geoSpots')
+      .mockReturnValueOnce(slow.promise)
+      .mockResolvedValue([{ ...counts, lat: 31, lon: 121, place: null, species: [], photos: [] }])
+    if (cached) {
+      const stale = { updatedAt: 1 }
+      if (firstDone) client.setQueryData(['archive', 'geo', 'summary'], completedSummary, stale)
+      client.setQueryData(['archive', 'geo', 'provinces'], [], stale)
+      client.setQueryData(['archive', 'geo', 'cities', '上海市'], [], stale)
+      client.setQueryData(['archive', 'geo', 'spots', '上海市', '浦东新区'], [], stale)
+    }
+    const hook = renderHook(
+      () => {
+        const summary = useGeoSummary()
+        return [
+          useGeoProvinces(summary.data?.pending).data,
+          useGeoCities('上海市').data,
+          useGeoSpots('上海市', '浦东新区').data,
+        ]
+      },
+      { wrapper: Wrapper },
+    )
+    await advance(1)
+    await advance(5001)
+    slow.resolve([])
+    await advance(10001)
+    expect(hook.result.current.map((rows) => rows?.length)).toEqual([1, 1, 1])
+    expect(read).toHaveBeenCalledTimes(firstDone ? 1 : 2)
+    expect(provinces).toHaveBeenCalledTimes(2)
+  },
+)
+
+it.each([false, true])(
+  'refreshes an unchanged GPS summary and discards old map reads on analysis completion (first frame=%s)',
+  async (firstFrame) => {
+    const summary = vi.spyOn(api, 'geoSummary').mockResolvedValue(completedSummary)
+    const provinces = vi.spyOn(api, 'geoProvinces').mockResolvedValue([])
+    const hook = renderHook(
+      () => {
+        useAnalysisProgress(libraryId)
+        const geo = useGeoSummary()
+        return useGeoProvinces(geo.data?.pending).data
+      },
+      { wrapper: Wrapper },
+    )
+    await advance(10)
+    if (!firstFrame) progress()
+    const stale = Promise.withResolvers<[]>()
+    const fresh = [{ province: '江苏省', photo_count: 1, species_count: 1 }]
+    provinces.mockReturnValueOnce(stale.promise).mockResolvedValue(fresh)
+    void client.invalidateQueries({ queryKey: ['archive', 'geo', 'provinces'] })
+    progress({ desired_state: 'completed', completed: 10, pending: 0, processing: 0 })
+    await advance(10)
+    expect(hook.result.current).toEqual(fresh)
+    stale.resolve([])
+    await advance(60000)
+    expect(hook.result.current).toEqual(fresh)
+    expect(summary).toHaveBeenCalledTimes(2)
+    expect(provinces).toHaveBeenCalledTimes(4)
+  },
+)
+
+it('loads the local summary and all map levels while offline', async () => {
+  const wasOnline = onlineManager.isOnline()
+  onlineManager.setOnline(false)
+  try {
+    vi.spyOn(api, 'geoSummary').mockResolvedValue(completedSummary)
+    vi.spyOn(api, 'geoProvinces').mockResolvedValue([])
+    vi.spyOn(api, 'geoCities').mockResolvedValue([])
+    vi.spyOn(api, 'geoSpots').mockResolvedValue([])
+    const hook = renderHook(
+      () => {
+        const summary = useGeoSummary()
+        return [
+          summary,
+          useGeoProvinces(summary.data?.pending),
+          useGeoCities('香港特别行政区'),
+          useGeoSpots('香港特别行政区', '荃湾区'),
+        ]
+      },
+      { wrapper: Wrapper },
+    )
+    await advance(10)
+    for (const query of hook.result.current) expect(query.isSuccess).toBe(true)
+  } finally {
+    onlineManager.setOnline(wasOnline)
+  }
+})
 
 it.each([false, true])(
   'keeps shared detail refetches pinned with archive enabled=%s',

@@ -3,6 +3,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
+import { engineStartupTimeout } from '../../shared/engine-request-timeout.js'
 import {
   callEngine,
   APP_PATH,
@@ -10,6 +11,7 @@ import {
   importFixtureLibrary,
   launchApp,
   makeTmpDataDir,
+  packagedLaunchEnv,
   REPO_ROOT,
   waitForEngineReady,
   waitForLibraryReady,
@@ -20,8 +22,10 @@ let handle: LaunchHandle
 let closed = false
 const observedEnginePids = new Set<number>()
 const mainErrors: string[] = []
-const expectedAppVersion = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'))
-  .version as string
+const packageInfo = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'))
+const expectedAppVersion = packageInfo.version as string
+const startupTimeout = engineStartupTimeout(process.platform)
+test.describe.configure({ timeout: startupTimeout + 60_000 })
 
 function watchMainErrors(target: LaunchHandle): void {
   target.app.process().stderr?.on('data', (data: Buffer) => {
@@ -33,12 +37,25 @@ function watchMainErrors(target: LaunchHandle): void {
 }
 
 function assertNoForcedShutdown(dataDir: string): void {
-  expect(readFileSync(join(dataDir, 'logs', 'electron.log'), 'utf8')).not.toContain(
-    'shutdown timed out',
-  )
+  const log = readFileSync(join(dataDir, 'logs', 'client.jsonl'), 'utf8')
+  expect(log).toContain('app_shutdown_complete')
+  expect(log).not.toContain('engine_shutdown_timeout_sigkill')
 }
 
 function ownedEnginePids(parentPid = handle.app.process().pid): number[] {
+  if (!parentPid) throw new Error('Missing test application PID')
+  if (process.platform === 'win32') {
+    const script = `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${parentPid} AND Name = 'plumelens-engine.exe'" | Select-Object -ExpandProperty ProcessId`
+    return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 10_000,
+    })
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(Number)
+      .filter((pid) => Number.isSafeInteger(pid) && pid > 0)
+  }
   return execFileSync('/bin/ps', ['-axo', 'pid=,ppid=,command='], { encoding: 'utf8' })
     .split('\n')
     .flatMap((line) => {
@@ -75,12 +92,7 @@ test('packaged lifecycle: duplicate userData launch exits without replacing the 
   const before = ownedEnginePids()
   expect(before).toHaveLength(1)
   const duplicate = spawn(APP_PATH, [`--user-data-dir=${handle.dataDir}`], {
-    env: {
-      ...process.env,
-      PLUMELENS_SKIP_ORPHAN_KILL: '1',
-      PLUMELENS_E2E_DISABLE_CLOSE_CONFIRM: '1',
-      PLUMELENS_E2E_SKIP_LOG_CONSENT: '1',
-    },
+    env: packagedLaunchEnv(),
     stdio: 'ignore',
   })
   try {
@@ -149,7 +161,7 @@ test('packaged security: sandbox, isolated preload, bearer auth and local path c
   expect(runtime.packaged).toBe(true)
   expect(runtime.appVersion).toBe(expectedAppVersion)
   expect(realpathSync(runtime.userData)).toBe(realpathSync(handle.dataDir))
-  expect(runtime.electron).toBe('41.6.0')
+  expect(runtime.electron).toBe(packageInfo.devDependencies.electron)
   expect(runtime.sandbox).toBe(true)
   expect(runtime.contextIsolation).toBe(true)
   expect(runtime.nodeIntegration).toBe(false)
@@ -208,28 +220,63 @@ test('packaged security: sandbox, isolated preload, bearer auth and local path c
   })
   expect(refusedExternalPath).toBe(true)
 
-  const outside = join(handle.dataDir, 'private-test-data.txt')
+  const outsideDir = join(handle.dataDir, 'outside')
+  mkdirSync(outsideDir, { recursive: true })
+  const outside = join(outsideDir, 'private-test-data.txt')
   const grid = join(handle.dataDir, 'derived', 'thumbnails', 'grid')
   mkdirSync(grid, { recursive: true })
   writeFileSync(outside, 'test-secret-must-not-be-served')
-  symlinkSync(outside, join(grid, 'escape.jpg'))
-  const protocol = await handle.page.evaluate(async () => {
+  if (process.platform === 'win32') {
+    symlinkSync(outsideDir, join(grid, 'escape'), 'junction')
+  } else {
+    symlinkSync(outside, join(grid, 'escape.jpg'))
+  }
+  const protocol = await handle.page.evaluate(async (win32) => {
     const status = async (url: string) => {
       const response = await fetch(url)
       return { status: response.status, body: await response.text() }
     }
     return {
       traversal: await status('plumelens://thumb/grid/%252e%252e/private-test-data.txt'),
-      symlink: await status('plumelens://thumb/grid/escape.jpg'),
+      symlink: await status(
+        win32
+          ? 'plumelens://thumb/grid/escape/private-test-data.txt'
+          : 'plumelens://thumb/grid/escape.jpg',
+      ),
       badHost: await status('plumelens://unsupported/file.jpg'),
       artworkStatus: (await fetch('plumelens://species-artwork/Alcedo%20atthis')).status,
     }
-  })
+  }, process.platform === 'win32')
   expect(protocol.traversal.status).toBe(403)
   expect(protocol.symlink.status).toBe(403)
   expect(protocol.badHost.status).toBe(400)
   expect(protocol.artworkStatus).toBe(200)
   expect(JSON.stringify(protocol)).not.toContain('test-secret-must-not-be-served')
+})
+
+test('packaged logging: consent, clearing and engine settings stay in sync', async () => {
+  const engineLogging = async () => {
+    const response = await callEngine(handle.page, '/settings/logging')
+    expect(response.ok).toBe(true)
+    return JSON.parse(response.body).enabled
+  }
+  expect(await engineLogging()).toBe(true)
+  const cleared = await handle.page.evaluate(() => window.plumelens!.clearLogs!())
+  expect(cleared.ok).toBe(true)
+  expect(await engineLogging()).toBe(true)
+  try {
+    const disabled = await handle.page.evaluate(() => window.plumelens!.setLoggingEnabled!(false))
+    expect(disabled.enabled).toBe(false)
+    expect(await engineLogging()).toBe(false)
+    const result = await handle.page.evaluate(() => window.plumelens!.clearLogs!())
+    expect(result.ok).toBe(true)
+    const status = await handle.page.evaluate(() => window.plumelens!.getLoggingStatus!())
+    expect(status.fileCount).toBe(0)
+    expect(await engineLogging()).toBe(false)
+  } finally {
+    await handle.page.evaluate(() => window.plumelens!.setLoggingEnabled!(true))
+  }
+  expect(await engineLogging()).toBe(true)
 })
 
 test('packaged lifecycle: owned engine crash automatically recovers authenticated IPC', async () => {
@@ -252,7 +299,7 @@ test('packaged lifecycle: owned engine crash automatically recovers authenticate
           return false
         }
       },
-      { timeout: 60_000, intervals: [500, 1_000] },
+      { timeout: startupTimeout + 10_000, intervals: [500, 1_000] },
     )
     .toBe(true)
   expect((await callEngine(handle.page, '/library')).ok).toBe(true)
@@ -285,7 +332,9 @@ test('packaged selection: new query API and native species picker use the frozen
   await handle.app.evaluate(({ BrowserWindow }) => {
     BrowserWindow.getAllWindows()[0].setSize(1360, 860)
   })
-  const picker = handle.page.getByRole('button', { name: '鸟种：全部', exact: true })
+  const picker = handle.page
+    .locator('.selection-controls')
+    .getByRole('button', { name: '鸟种：全部', exact: true })
   await expect(picker).toBeVisible()
   await picker.click()
   await expect(handle.page.getByRole('searchbox', { name: '查找当前文件夹中的鸟种' })).toBeFocused()
@@ -364,8 +413,9 @@ test('packaged lifecycle: engine observes a killed owner and exits itself', asyn
     await expect
       .poll(() => enginePids.filter((pid) => isAlive(pid)), { timeout: 20_000 })
       .toEqual([])
+    // Pipe EOF may trigger shutdown well before the periodic parent PID check.
     expect(readFileSync(join(dataDir, 'logs', 'engine.jsonl'), 'utf8')).toContain(
-      'Parent exited; requesting own engine shutdown',
+      'PlumeLens Engine shutting down',
     )
   } finally {
     await isolated.app.close().catch(() => {})

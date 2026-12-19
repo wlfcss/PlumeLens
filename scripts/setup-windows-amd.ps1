@@ -26,12 +26,14 @@ if ($GfxTarget -eq 'gfx1100' -and (Test-Path .tools\amd-wheels)) {
     $archives = @(Get-ChildItem .tools\amd-wheels -File | Where-Object { $_.Name -like '*.whl' -or $_.Name -like '*.tar.gz' } | ForEach-Object FullName)
 }
 if ($archives.Count -ge 10) {
-    & $uvCommand pip install --python .venv-amd\Scripts\python.exe @archives -r .tools\locked-amd-requirements.txt
+    & $uvCommand pip install --python .venv-amd\Scripts\python.exe @archives
 } else {
     & $uvCommand pip install --python .venv-amd\Scripts\python.exe --index https://repo.amd.com/rocm/whl-multi-arch/ "torch[device-$GfxTarget]==2.12.0+rocm7.14.1" "torchvision[device-$GfxTarget]==0.27.0+rocm7.14.1"
-    if ($LASTEXITCODE -ne 0) { throw 'AMD runtime installation failed' }
-    & $uvCommand pip install --python .venv-amd\Scripts\python.exe --no-deps -r .tools\locked-amd-requirements.txt
 }
+if ($LASTEXITCODE -ne 0) { throw 'AMD runtime installation failed' }
+# The export contains "-e .". Resolving its dependencies would reintroduce
+# the non-ROCm torch constraints from pyproject.toml on the cached-wheel path.
+& $uvCommand pip install --python .venv-amd\Scripts\python.exe --no-deps -r .tools\locked-amd-requirements.txt
 if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
 & .\.venv-amd\Scripts\python.exe -c "import torch, torchvision, transformers; assert '+rocm' in torch.__version__, f'Expected ROCm torch, got {torch.__version__}'"
 if ($LASTEXITCODE -ne 0) { throw 'ROCm torch verification failed after dependency installation' }
@@ -42,7 +44,7 @@ if ($InstallOnly) {
 & .\.venv-amd\Scripts\python.exe scripts\benchmark-windows.py --species --output .tools\amd-benchmark.json
 if ($LASTEXITCODE -ne 0) { throw 'AMD model validation failed; the normal environment remains available' }
 $report = Get-Content .tools\amd-benchmark.json -Raw -Encoding UTF8 | ConvertFrom-Json
-if (-not $report.species.finite -or $report.species.cpu_top1 -ne $report.species.rocm_top1 -or $report.species.max_probability_error -gt 0.0001) { throw 'AMD output parity check failed' }
+if (-not $report.species.finite -or $report.species.cpu_top1 -ne $report.species.rocm_top1 -or $report.species.max_probability_error -gt 0.0001 -or $report.species.reject_score_error -gt 0.0001) { throw 'AMD output parity check failed' }
 foreach ($model in $report.models.PSObject.Properties) {
     if (-not $model.Value.within_tolerance) { throw "DirectML output parity failed: $($model.Name)" }
 }

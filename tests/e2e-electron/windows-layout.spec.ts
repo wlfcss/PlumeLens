@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { engineStartupTimeout } from '../../shared/engine-request-timeout.js'
 import { launchApp, waitForEngineReady, REPO_ROOT } from './helpers/launch.js'
@@ -11,6 +11,7 @@ test('Windows: native dark caption, actual CJK font and compact window layout', 
   )
   test.setTimeout(engineStartupTimeout(process.platform) + 120_000)
   const scale = process.env.PLUMELENS_E2E_SCALE ?? '1'
+  mkdirSync(join(REPO_ROOT, '.tools'), { recursive: true })
   const { app, page } = await launchApp(process.env.PLUMELENS_REVIEW_DATA_DIR!, {
     extraArgs: [`--force-device-scale-factor=${scale}`],
   })

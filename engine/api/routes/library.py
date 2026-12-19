@@ -11,7 +11,7 @@ import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Literal, cast
 
 import aiosqlite
 import structlog
@@ -27,6 +27,7 @@ from engine.api.schemas.library import (
     PhotoBatchRequest,
     PhotoBatchResponse,
     PhotoReview,
+    PhotoRow,
     PhotoSummary,
     RelinkLibraryRequest,
     RelinkLibraryResponse,
@@ -50,10 +51,11 @@ from engine.services.event_bus import (
 )
 from engine.services.library_projection import (
     LibraryProjectionNotFound,
-    load_library_photos,
     load_library_photos_by_ids,
     load_photo_review,
+    project_library_photos,
     projection_revision,
+    read_library_projection_inputs,
 )
 from engine.services.library_projection import (
     _apply_group_species_consensus as _apply_group_species_consensus,
@@ -65,11 +67,7 @@ from engine.services.library_projection import (
     _match_overrides_to_detections as _match_overrides_to_detections,
 )
 from engine.services.library_relink import RelinkAnalysis, RelinkedPhoto, verify_relinked_photo
-from engine.services.library_summary import (
-    dump_compact_summary_row,
-    normalize_root_prefix,
-    prepare_library_summary,
-)
+from engine.services.library_summary import prepare_library_summary
 from engine.services.photo_input import invalidate_derived_input
 from engine.services.scanner import backfill_hashes, scan_library
 from engine.services.selection import (
@@ -130,37 +128,26 @@ async def _db(request: Request) -> Database:
     return db
 
 
-async def _path_exists(path: str) -> bool:
-    return await asyncio.to_thread(Path(path).exists)
-
-
-async def _sync_library_path_status(db: Database, row: Any) -> LibraryStatus:
-    """Keep library.status honest when the source root was moved/renamed externally."""
-    current = LibraryStatus(str(row["status"]))
-    root_path = str(row["root_path"])
-    exists = await _path_exists(root_path)
-
-    if not exists:
-        if current != LibraryStatus.PATH_MISSING:
-            async with db.transaction() as conn:
-                await conn.execute(
-                    "UPDATE libraries SET status = ? WHERE id = ?",
-                    (LibraryStatus.PATH_MISSING.value, str(row["id"])),
-                )
-        return LibraryStatus.PATH_MISSING
-
-    if current == LibraryStatus.PATH_MISSING:
+async def _sync_library_path_status(db: Database, library: LibrarySummary) -> LibraryStatus:
+    """A stale filesystem check must not overwrite a newer scan or relink."""
+    is_directory = await asyncio.to_thread(Path(library.root_path).is_dir)
+    status = library.status
+    if not is_directory:
+        status = LibraryStatus.PATH_MISSING
+    elif status == LibraryStatus.PATH_MISSING:
+        status = LibraryStatus.READY
+    if status != library.status:
         async with db.transaction() as conn:
             await conn.execute(
-                "UPDATE libraries SET status = ? WHERE id = ?",
-                (LibraryStatus.READY.value, str(row["id"])),
+                "UPDATE libraries SET status=? WHERE id=? AND root_path=? AND status=?",
+                (status.value, library.id, library.root_path, library.status.value),
             )
-        return LibraryStatus.READY
-
-    return current
+    return status
 
 
-async def _fetch_library_summary(db: Database, library_id: str) -> LibrarySummary | None:
+async def _fetch_library_summary(
+    db: Database, library_id: str, *, sync_path: bool = True
+) -> LibrarySummary | None:
     async with db.read_snapshot() as conn:
         async with conn.execute(
             "SELECT * FROM libraries WHERE id = ?",
@@ -183,14 +170,12 @@ async def _fetch_library_summary(db: Database, library_id: str) -> LibrarySummar
         ) as cur:
             analyzed_row = await cur.fetchone()
         analyzed = int(analyzed_row["c"]) if analyzed_row else 0
-    status = await _sync_library_path_status(db, row)
-
-    return LibrarySummary(
+    summary = LibrarySummary(
         id=str(row["id"]),
         display_name=str(row["display_name"]),
         parent_path=str(row["parent_path"]),
         root_path=str(row["root_path"]),
-        status=status,
+        status=LibraryStatus(str(row["status"])),
         total_count=total,
         analyzed_count=analyzed,
         recursive=bool(int(row["recursive"])),
@@ -202,15 +187,21 @@ async def _fetch_library_summary(db: Database, library_id: str) -> LibrarySummar
             str(row["last_analyzed_at"]) if row["last_analyzed_at"] is not None else None
         ),
     )
+    if sync_path:
+        summary.status = await _sync_library_path_status(db, summary)
+    return summary
 
 
 @router.get("", response_model=list[LibrarySummary])
 async def list_libraries(request: Request) -> list[LibrarySummary]:
     """GET /library — all libraries, most recently opened first."""
     db = await _db(request)
-    async with db.read_snapshot() as conn, conn.execute(
-        "SELECT id FROM libraries ORDER BY last_opened_at DESC",
-    ) as cur:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT id FROM libraries ORDER BY last_opened_at DESC",
+        ) as cur,
+    ):
         ids = [str(r["id"]) for r in await cur.fetchall()]
     out: list[LibrarySummary] = []
     for lid in ids:
@@ -277,6 +268,18 @@ async def library_events(request: Request, library_id: str) -> StreamingResponse
     )
 
 
+def _resolve_library_root(value: str) -> Path:
+    try:
+        root = Path(value).expanduser().resolve()
+        if not root.exists():
+            raise HTTPException(status_code=400, detail="Path does not exist")
+        if not root.is_dir():
+            raise HTTPException(status_code=400, detail="Not a directory")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Cannot access folder") from exc
+    return root
+
+
 @router.post("/import", response_model=LibrarySummary, status_code=201)
 async def import_library(
     request: Request,
@@ -289,12 +292,7 @@ async def import_library(
     导入立刻返回，用户可浏览缩略图；哈希在后台补齐，分析任务依赖此哈希就绪。
     """
     db = await _db(request)
-    # 纯同步路径操作耗时可忽略，不值得额外 asyncio.to_thread 包装
-    root = Path(body.root_path).expanduser().resolve()  # noqa: ASYNC240
-    if not root.exists():  # noqa: ASYNC240
-        raise HTTPException(status_code=400, detail=f"Path does not exist: {root}")
-    if not root.is_dir():  # noqa: ASYNC240
-        raise HTTPException(status_code=400, detail=f"Not a directory: {root}")
+    root = await asyncio.to_thread(_resolve_library_root, body.root_path)
 
     display = body.display_name or root.name or "未命名文件夹"
     parent = str(root.parent)
@@ -349,7 +347,6 @@ async def import_library(
         await logger.ainfo(
             "Library imported",
             library_id=library_id,
-            root=root_str,
             added=report.added,
             unchanged=report.unchanged,
             updated=report.updated,
@@ -375,7 +372,7 @@ async def _relink_inputs(
 ) -> tuple[list[aiosqlite.Row], list[aiosqlite.Row]]:
     async with conn.execute(
         "SELECT id,file_path,file_size,file_mtime,companion_path,companion_size,companion_mtime,"
-        "file_hash,input_revision,input_needs_scan "
+        "file_hash,input_revision,input_needs_scan,scan_fingerprint "
         "FROM photos WHERE library_id=? ORDER BY id",
         (library_id,),
     ) as cur:
@@ -405,6 +402,7 @@ def _verify_relink_inputs(
             Path(row["companion_path"]) if row["companion_path"] else None,
             row["file_hash"],
             analyses.get(row["id"], []),
+            scan_fingerprint=row["scan_fingerprint"],
         )
         for row in photos
     ]
@@ -431,6 +429,8 @@ def _needs_relink(
     ):
         return True
     fingerprint = candidate.fingerprint()
+    if row["scan_fingerprint"] and row["scan_fingerprint"] != fingerprint:
+        return True
     return any(a.source_fingerprint and a.source_fingerprint != fingerprint for a in analyses)
 
 
@@ -451,7 +451,8 @@ async def _apply_relinked_photo(
     )
     if not candidate.verified or row["input_needs_scan"]:
         await conn.execute(
-            "UPDATE photos SET input_needs_scan=1,file_hash=NULL,width=NULL,height=NULL,"
+            "UPDATE photos SET input_needs_scan=1,file_hash=NULL,scan_fingerprint=NULL,"
+            "width=NULL,height=NULL,"
             "exif_json=NULL WHERE id=?",
             (id_,),
         )
@@ -461,13 +462,16 @@ async def _apply_relinked_photo(
     primary_stamp = candidate.primary.stamp
     assert primary_stamp is not None
     companion_stamp = candidate.companion.stamp if candidate.companion else None
+    fingerprint = candidate.fingerprint()
     await conn.execute(
-        "UPDATE photos SET file_size=?,file_mtime=?,companion_size=?,companion_mtime=? WHERE id=?",
+        "UPDATE photos SET file_size=?,file_mtime=?,companion_size=?,companion_mtime=?,"
+        "scan_fingerprint=? WHERE id=?",
         (
             primary_stamp.size,
             primary_stamp.mtime,
             companion_stamp.size if companion_stamp else None,
             companion_stamp.mtime if companion_stamp else None,
+            fingerprint,
             id_,
         ),
     )
@@ -477,7 +481,6 @@ async def _apply_relinked_photo(
     paths = {Path(row["file_path"]): str(next_primary)}
     if row["companion_path"] and next_companion:
         paths[Path(row["companion_path"])] = str(next_companion)
-    fingerprint = candidate.fingerprint()
     for analysis in analyses:
         source_path = paths.get(Path(analysis.source_path)) if analysis.source_path else None
         if analysis.source_path and source_path is None:
@@ -510,11 +513,7 @@ async def relink_library(
 ) -> RelinkLibraryResponse:
     """Point a moved library at a new root and retain results for verified inputs."""
     db = await _db(request)
-    new_root = Path(body.root_path).expanduser().resolve()  # noqa: ASYNC240
-    if not new_root.exists():  # noqa: ASYNC240
-        raise HTTPException(status_code=400, detail=f"Path does not exist: {new_root}")
-    if not new_root.is_dir():  # noqa: ASYNC240
-        raise HTTPException(status_code=400, detail=f"Not a directory: {new_root}")
+    new_root = await asyncio.to_thread(_resolve_library_root, body.root_path)
 
     async with db.transaction() as conn:
         async with conn.execute("SELECT root_path FROM libraries WHERE id=?", (library_id,)) as cur:
@@ -668,43 +667,16 @@ def _encode_summary_rows(photos: list[PhotoSummary]) -> bytes:
     return _SUMMARY_ROWS.dump_json(photos)[1:-1]
 
 
-def _encode_compact_summary_rows(photos: list[PhotoSummary], root_prefix: str) -> bytes:
-    return b",".join(dump_compact_summary_row(photo, root_prefix) for photo in photos)
-
-
 async def _stream_library_summary(
-    detail: LibraryDetail,
-    photos: list[PhotoSummary],
-    *,
-    batches: bool = False,
-    compact: bool = False,
+    detail: LibraryDetail, photos: list[PhotoSummary]
 ) -> AsyncIterator[bytes]:
-    # The nested models have already been validated by library projection.
-    # Reuse their serializers and the envelope fields used by the buffered path.
-    root_prefix = normalize_root_prefix(detail.library.root_path) if compact else ""
-    if batches:
-        yield detail.model_dump_json(exclude={"photos"}).encode() + b"\n"
-    else:
-        yield b'{"library":' + detail.library.model_dump_json().encode() + b',"photos":['
+    """Stream ordinary JSON. NDJSON uses the prepared scene batches below."""
+    yield b'{"library":' + detail.library.model_dump_json().encode() + b',"photos":['
     for start in range(0, len(photos), _SUMMARY_ROWS_PER_CHUNK):
         await asyncio.sleep(0)
-        chunk = photos[start : start + _SUMMARY_ROWS_PER_CHUNK]
-        if batches:
-            rows = (
-                _encode_compact_summary_rows(chunk, root_prefix)
-                if compact
-                else _encode_summary_rows(chunk)
-            )
-            yield b"[" + rows + b"]\n"
-        else:
-            rows = _encode_summary_rows(chunk)
-            yield (b"," if start else b"") + rows
-    if batches:
-        # The count is from the same photo snapshot. Library metadata can be
-        # read earlier and legitimately carry a different photo_total.
-        yield f"{len(photos)}\n".encode()
-    else:
-        yield b"]," + detail.model_dump_json(exclude={"library", "photos"}).encode()[1:]
+        rows = _encode_summary_rows(photos[start : start + _SUMMARY_ROWS_PER_CHUNK])
+        yield (b"," if start else b"") + rows
+    yield b"]," + detail.model_dump_json(exclude={"library", "photos"}).encode()[1:]
 
 
 async def _stream_prepared_summary(
@@ -735,64 +707,72 @@ async def library_detail(
     """
     started = time.perf_counter()
     db = await _db(request)
-    summary = await _fetch_library_summary(db, library_id)
-    if summary is None:
-        raise HTTPException(status_code=404, detail="Library not found")
+    projections: SelectionProjectionCache = request.app.state.selection_projections
+    invalidated = projections.watch_invalidation(library_id)
+    # Nested reads reuse the task's WAL snapshot. Release it before filesystem
+    # checks, CPU projection or streaming so a slow client never pins a reader.
+    async with db.read_snapshot():
+        summary = await _fetch_library_summary(db, library_id, sync_path=False)
+        if summary is None:
+            raise HTTPException(status_code=404, detail="Library not found")
+        rows, context_rows, overrides = await read_library_projection_inputs(
+            db, library_id, limit=limit, offset=offset
+        )
+    summary.status = await _sync_library_path_status(db, summary)
     photo_total = summary.total_count
-
+    full_folder = limit is None and offset == 0
     batches = request.headers.get("accept") == _SUMMARY_BATCH_MEDIA_TYPE
     use_compact = batches and summary_format == "compact-v1"
-    try:
-        if (
-            batches
-            and view == "summary"
-            and limit is None
-            and photo_total >= _SUMMARY_STREAM_THRESHOLD
-        ):
-            projections: SelectionProjectionCache = request.app.state.selection_projections
-            prepared = await prepare_library_summary(
-                db,
-                library_id,
-                include_selection_snapshot,
-                projections.latest(library_id) if include_selection_snapshot else None,
-                root_path=summary.root_path,
-                compact=use_compact,
-            )
-            if prepared.selection is not None:
-                projections.store(library_id, prepared.selection)
-            detail = LibraryDetail(
-                library=summary,
-                photos=[],
-                projection_revision=prepared.revision,
-                photo_total=photo_total,
-                photo_offset=offset,
-                summary_format="compact-v1" if use_compact else None,
-            )
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
-            payload_bytes = sum(len(r) for r in prepared.rows)
-            return StreamingResponse(
-                _stream_prepared_summary(detail, prepared.rows),
-                media_type=_SUMMARY_BATCH_MEDIA_TYPE,
-                headers={
-                    "Vary": "Accept",
-                    "Cache-Control": "no-store",
-                    "X-PlumeLens-Projection-Ms": f"{elapsed_ms:.1f}",
-                    "X-PlumeLens-Photo-Count": str(len(prepared.rows)),
-                    "X-PlumeLens-Payload-Bytes": str(payload_bytes),
-                },
-            )
-        photos = await load_library_photos(
-            db, library_id, limit=limit, offset=offset, summary=view == "summary"
+    stream = view == "summary" and full_folder and photo_total >= _SUMMARY_STREAM_THRESHOLD
+    if batches and stream:
+        prepared = await prepare_library_summary(
+            library_id,
+            rows,
+            overrides,
+            include_selection_snapshot,
+            projections.latest(library_id) if include_selection_snapshot else None,
+            root_path=summary.root_path,
+            compact=use_compact,
         )
-    except LibraryProjectionNotFound as exc:
-        raise HTTPException(status_code=404, detail="Library not found") from exc
+        if invalidated.is_set():
+            raise HTTPException(status_code=409, detail="Selection snapshot expired")
+        if prepared.selection is not None:
+            projections.store(library_id, prepared.selection)
+        detail = LibraryDetail(
+            library=summary,
+            photos=[],
+            projection_revision=prepared.revision,
+            photo_total=photo_total,
+            photo_offset=offset,
+            summary_format="compact-v1" if use_compact else None,
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        payload_bytes = sum(len(r) for r in prepared.rows)
+        return StreamingResponse(
+            _stream_prepared_summary(detail, prepared.rows),
+            media_type=_SUMMARY_BATCH_MEDIA_TYPE,
+            headers={
+                "Vary": "Accept",
+                "Cache-Control": "no-store",
+                "X-PlumeLens-Projection-Ms": f"{elapsed_ms:.1f}",
+                "X-PlumeLens-Photo-Count": str(len(prepared.rows)),
+                "X-PlumeLens-Payload-Bytes": str(payload_bytes),
+            },
+        )
+    photos = cast(
+        "list[PhotoRow] | list[PhotoSummary]",
+        await asyncio.to_thread(
+            project_library_photos, rows, context_rows, overrides, view == "summary"
+        ),
+    )
     revision = None
-    if limit is None:
+    if full_folder:
         if include_selection_snapshot:
-            projections: SelectionProjectionCache = request.app.state.selection_projections
             projection = await asyncio.to_thread(
                 build_selection_projection, library_id, photos, projections.latest(library_id)
             )
+            if invalidated.is_set():
+                raise HTTPException(status_code=409, detail="Selection snapshot expired")
             projections.store(library_id, projection)
             revision = projection.revision
         else:
@@ -802,7 +782,6 @@ async def library_detail(
     if limit is not None and offset + len(photos) < photo_total:
         next_offset = offset + len(photos)
 
-    stream = view == "summary" and limit is None and len(photos) >= _SUMMARY_STREAM_THRESHOLD
     detail = LibraryDetail(
         library=summary,
         photos=[] if stream else photos,
@@ -811,18 +790,12 @@ async def library_detail(
         photo_offset=offset,
         photo_limit=limit,
         next_offset=next_offset,
-        summary_format="compact-v1" if (stream and use_compact) else None,
     )
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     if stream:
         return StreamingResponse(
-            _stream_library_summary(
-                detail,
-                cast("list[PhotoSummary]", photos),
-                batches=batches,
-                compact=use_compact,
-            ),
-            media_type=_SUMMARY_BATCH_MEDIA_TYPE if batches else "application/json",
+            _stream_library_summary(detail, cast("list[PhotoSummary]", photos)),
+            media_type="application/json",
             headers={
                 "Vary": "Accept",
                 "Cache-Control": "no-store",
@@ -846,9 +819,11 @@ async def library_photos_batch(
     """Hydrate a bounded page of photo summaries/rows by ID with scene-consistent consensus."""
     started = time.perf_counter()
     db = await _db(request)
+    projection = None
     if projection_revision is not None:
         projections: SelectionProjectionCache = request.app.state.selection_projections
-        if projections.get(library_id, projection_revision) is None:
+        projection = projections.get(library_id, projection_revision)
+        if projection is None:
             raise HTTPException(status_code=409, detail="Selection snapshot expired")
     try:
         photos = await load_library_photos_by_ids(
@@ -856,6 +831,10 @@ async def library_photos_batch(
         )
     except LibraryProjectionNotFound as exc:
         raise HTTPException(status_code=404, detail="Library not found") from exc
+    if projection is not None and not await asyncio.to_thread(
+        projection.matches_batch, body.photo_ids, photos
+    ):
+        raise HTTPException(status_code=409, detail="Selection snapshot expired")
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     response.headers["X-PlumeLens-Projection-Ms"] = f"{elapsed_ms:.1f}"
     response.headers["X-PlumeLens-Photo-Count"] = str(len(photos))
@@ -912,10 +891,13 @@ async def selection_query(
 async def build_photo_thumbnail(request: Request, photo_id: str) -> dict:
     """POST /library/photo/{photo_id}/thumbnail — rebuild one visible thumbnail."""
     db = await _db(request)
-    async with db.read_snapshot() as conn, conn.execute(
-        "SELECT library_id FROM photos WHERE id = ?",
-        (photo_id,),
-    ) as cur:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT library_id FROM photos WHERE id = ?",
+            (photo_id,),
+        ) as cur,
+    ):
         row = await cur.fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Photo not found")
@@ -929,10 +911,13 @@ async def build_photo_thumbnail(request: Request, photo_id: str) -> dict:
     cache_root = thumbnail_cache_root(settings.data_dir)
 
     result = await ensure_thumbnails_for_photo(db, photo_id, cache_root, force=True)
-    async with db.read_snapshot() as conn, conn.execute(
-        "SELECT thumb_grid, thumb_preview FROM photos WHERE id = ?",
-        (photo_id,),
-    ) as cur:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT thumb_grid, thumb_preview FROM photos WHERE id = ?",
+            (photo_id,),
+        ) as cur,
+    ):
         updated = await cur.fetchone()
 
     built = result is not None
@@ -962,11 +947,22 @@ async def delete_library(request: Request, library_id: str) -> None:
     一没就再也定位不到那些文件 —— 那是永久泄漏。
     """
     db = await _db(request)
+    from engine.services.analysis_worker import get_batch_lock
+
+    async with db.export_registration_lock, get_batch_lock(library_id):
+        await _remove_library(request, db, library_id)
+
+
+async def _remove_library(request: Request, db: Database, library_id: str) -> None:
     from engine.services.analysis_worker import cancel_library_worker
-    from engine.services.exporter import cancel_library_export_jobs
+    from engine.services.exporter import cancel_library_export_jobs, wait_for_export_jobs
 
     cancel_library_export_jobs(library_id)
-    await cancel_library_worker(library_id)
+    # On export timeout the library stays live. Preserve its analysis claims.
+    if not await wait_for_export_jobs(library_id=library_id):
+        raise HTTPException(status_code=409, detail="Export is still stopping")
+    if not await cancel_library_worker(library_id):
+        raise HTTPException(status_code=409, detail="Analysis is still stopping")
 
     async with db.transaction() as conn:
         async with conn.execute(

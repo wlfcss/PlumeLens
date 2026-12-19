@@ -1,10 +1,15 @@
 import hashlib
 import io
 import json
+import os
+import subprocess
+import sys
 import tarfile
 import zipfile
+from pathlib import Path
 
 import pytest
+from scripts.build_model_manifest import TRACKED_ASSETS
 from scripts.restore_models import restore_models
 
 
@@ -69,6 +74,58 @@ def test_invalid_model_does_not_replace_an_existing_valid_file(tmp_path):
         restore_models(archive, models, manifest)
     assert (models / "model.bin").read_bytes() == b"original"
     assert not list(models.glob("*.download"))
+
+
+def test_invalid_last_member_leaves_all_installed_assets_and_manifest_unchanged(tmp_path):
+    models = tmp_path / "models"
+    models.mkdir()
+    original = {"first.bin": b"v1", "second.bin": b"v1", "manifest.json": b"old manifest"}
+    for name, data in original.items():
+        (models / name).write_bytes(data)
+    expected = {"size": 2, "sha256": hashlib.sha256(b"v2").hexdigest()}
+    manifest = tmp_path / "trusted.json"
+    manifest.write_text(json.dumps({"assets": {"first.bin": expected, "second.bin": expected}}))
+    archive = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr("first.bin", b"v2")
+        output.writestr("second.bin", b"bad")
+    with pytest.raises(ValueError, match="mismatch: second.bin"):
+        restore_models(archive, models, manifest)
+    assert {file.name: file.read_bytes() for file in models.iterdir()} == original
+
+
+def test_require_tracked_cli_without_editable_install(tmp_path):
+    archive = tmp_path / "bundle.zip"
+    models = tmp_path / "models"
+    models.mkdir()
+    manifest = models / "manifest.json"
+    expected = {"size": 2, "sha256": hashlib.sha256(b"v2").hexdigest()}
+    manifest.write_text(json.dumps({"assets": dict.fromkeys(TRACKED_ASSETS, expected)}))
+    os.utime(manifest, (1_600_000_000, 1_600_000_000))
+    original_time = manifest.stat().st_mtime_ns
+    with zipfile.ZipFile(archive, "w") as output:
+        for name in TRACKED_ASSETS:
+            output.writestr(name, b"v2")
+    script = Path(__file__).resolve().parents[3] / "scripts" / "restore_models.py"
+    subprocess.run(
+        [
+            sys.executable,
+            "-E",
+            "-S",
+            str(script),
+            "--archive",
+            str(archive),
+            "--models-dir",
+            str(models),
+            "--trusted-manifest",
+            str(manifest),
+            "--require-tracked",
+        ],
+        check=True,
+        cwd=tmp_path,
+    )
+    assert all((models / name).read_bytes() == b"v2" for name in TRACKED_ASSETS)
+    assert manifest.stat().st_mtime_ns == original_time
 
 
 @pytest.mark.parametrize("checkout_payload", [b"reviewed metadata", b"modified", None])

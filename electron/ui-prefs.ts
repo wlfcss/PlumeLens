@@ -96,11 +96,7 @@ export function readLoggingPreferences(prefsFilePath?: string): LoggingPreferenc
   const consent: LoggingConsentState = prefs.loggingConsent ?? 'unset'
   const consentVersion = prefs.loggingConsentVersion ?? 0
   const enabled =
-    consent === 'enabled'
-      ? (prefs.loggingEnabled ?? true)
-      : consent === 'disabled'
-        ? (prefs.loggingEnabled ?? false)
-        : false
+    consent === 'enabled' && consentVersion >= LOG_CONSENT_VERSION && (prefs.loggingEnabled ?? true)
   const level: 'info' | 'debug' = prefs.loggingLevel ?? 'info'
   return {
     consent,
@@ -123,6 +119,7 @@ export function saveLoggingPreferences(
     enabled: patch.enabled ?? current.enabled,
     level: patch.level ?? current.level,
   }
+  if (next.consent !== 'enabled' || next.consentVersion < LOG_CONSENT_VERSION) next.enabled = false
   writeUiPreferences(
     {
       loggingConsent: next.consent,

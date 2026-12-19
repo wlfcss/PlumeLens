@@ -60,9 +60,38 @@ it('returns complete ordered photos with the pinned revision and a separate snap
 })
 
 it('shares unchanged rows and nested fields while consuming the next revision', async () => {
-  const unchanged = { id: 'a', decision: null } as PhotoRow
-  const changed = { id: 'b', decision: null, exif: { ISO: 400 } } as PhotoRow
-  const incoming = { ...changed, decision: 'reject', exif: { ISO: 400 } }
+  const unchanged: PhotoRow = {
+    id: 'a',
+    file_path: '/tmp/a.jpg',
+    file_name: 'a.jpg',
+    format: 'JPG',
+    width: null,
+    height: null,
+    thumb_grid: null,
+    thumb_preview: null,
+    created_at: '2026-11-22T09:00:00Z',
+    shot_at: '2026-11-22T09:00:00Z',
+    scene_id: null,
+    pipeline_version: null,
+    grade: null,
+    quality_score: null,
+    bird_count: null,
+    species: null,
+    species_latin: null,
+    manual_species: false,
+    decision: null,
+    exif: null,
+    best_detection: null,
+    detections: null,
+  }
+  const changed: PhotoRow = {
+    ...unchanged,
+    id: 'b',
+    file_path: '/tmp/b.jpg',
+    file_name: 'b.jpg',
+    exif: { ISO: 400 },
+  }
+  const incoming: PhotoRow = { ...changed, decision: 'reject', exif: { ISO: 400 } }
   simulateSummary(header, [unchanged], [incoming], 2)
 
   const next = await api.libraryDetail('large', {

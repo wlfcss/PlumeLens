@@ -75,6 +75,8 @@ export interface LoggingPreferences {
 export interface LoggingStatusSnapshot {
   consent: LoggingConsentState
   consentVersion: number
+  /** Identifies batches from the current logging period. Null while opted out. */
+  logBatchRevision: number | null
   enabled: boolean
   level: 'info' | 'debug'
   deviceId: string | null
@@ -140,7 +142,8 @@ export interface GpuDeviceInfo {
 export interface SystemProfileSnapshot {
   collectedAt: string
   deviceId: string
-  deviceIdSource: 'macos_ioreg' | 'windows_registry' | 'windows_cim' | 'linux_machine_id' | 'fallback_random'
+  deviceIdSource:
+    'macos_ioreg' | 'windows_registry' | 'windows_cim' | 'linux_machine_id' | 'fallback_random'
   sessionId: string
   app: {
     version: string

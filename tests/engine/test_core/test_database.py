@@ -51,6 +51,16 @@ class TestDatabaseInit:
 
 
 class TestSchema:
+    async def test_reopen_pre_review_v15_adds_override_exclusions(self, db: Database) -> None:
+        async with db.transaction() as conn:
+            await conn.execute("DROP TABLE photo_species_override_exclusions")
+        await db.close()
+        await db.connect()
+        assert await db.get_schema_version() == SCHEMA_VERSION
+        assert "photo_species_override_exclusions" in await db.list_tables()
+        async with db.conn.execute("PRAGMA foreign_key_check") as cur:
+            assert not await cur.fetchall()
+
     async def test_all_expected_tables_created(self, db: Database) -> None:
         tables = await db.list_tables()
         assert set(tables) >= {
@@ -196,6 +206,38 @@ class TestConstraints:
                 lib_id,
             ),
         )
+
+    async def test_reopen_v15_preserves_and_extends_single_layout_exclusions(
+        self, db: Database
+    ) -> None:
+        async with db.transaction() as conn:
+            await self._insert_library(db)
+            await self._insert_photo(db)
+            await conn.execute(
+                "INSERT INTO photo_species_overrides "
+                "(photo_id,bird_index,canonical_sci,updated_at) "
+                "VALUES ('p1',1,'Ardea alba','2026-04-24')"
+            )
+            await conn.execute("DROP TABLE photo_species_override_exclusions")
+            await conn.execute(
+                "CREATE TABLE photo_species_override_exclusions (photo_id TEXT NOT NULL, "
+                "bird_index INTEGER NOT NULL, detection_layout TEXT NOT NULL, "
+                "PRIMARY KEY (photo_id,bird_index), FOREIGN KEY (photo_id,bird_index) "
+                "REFERENCES photo_species_overrides(photo_id,bird_index) ON DELETE CASCADE)"
+            )
+            await conn.execute("INSERT INTO photo_species_override_exclusions VALUES ('p1',1,'a')")
+
+        await db.close()
+        await db.connect()
+        assert await db.get_schema_version() == 15
+        async with db.transaction() as conn:
+            insert = "INSERT INTO photo_species_override_exclusions VALUES ('p1',1,?)"
+            await conn.execute(insert, ("b",))
+            with pytest.raises(aiosqlite.IntegrityError):
+                await conn.execute(insert, ("a",))
+            await conn.execute("DELETE FROM photo_species_overrides WHERE photo_id='p1'")
+            async with conn.execute("SELECT * FROM photo_species_override_exclusions") as cur:
+                assert not await cur.fetchall()
 
     async def test_partial_unique_active_result(self, db: Database) -> None:
         """uq_analysis_active：每张照片至多一条 is_active=1。"""
@@ -533,3 +575,20 @@ async def test_v10_migration_collapses_duplicate_active_tasks_and_keeps_history(
             assert "uq_queue_active_photo" in {row[1] for row in await cur.fetchall()}
     finally:
         await db.close()
+
+
+async def test_newer_database_is_not_silently_downgraded(tmp_path: Path):
+    path = tmp_path / "future.db"
+    async with aiosqlite.connect(path) as conn:
+        await conn.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
+    db = Database(path)
+    try:
+        with pytest.raises(RuntimeError, match="newer"):
+            await db.connect()
+    finally:
+        await db.close()
+    async with aiosqlite.connect(path) as conn:
+        async with conn.execute("PRAGMA user_version") as cur:
+            assert (await cur.fetchone())[0] == SCHEMA_VERSION + 1
+        async with conn.execute("SELECT COUNT(*) FROM sqlite_master") as cur:
+            assert (await cur.fetchone())[0] == 0

@@ -74,6 +74,11 @@ let mainWindow: BrowserWindow | null = null
 let processManager: ProcessManager | null = null
 let allowAppQuit = false
 let allowWindowClose = false
+let loggingConsentRevision = 0
+// Keep the first opt-in's startup buffer. Revocation and clear invalidate even
+// batches already travelling over IPC, independently of pending device probes.
+let logBatchRevision = 0
+let logClearsInProgress = 0
 let cachedDeviceRecord: DeviceIdRecord | null = null
 let cachedSystemProfile: SystemProfileSnapshot | null = null
 let systemProfilePromise: Promise<SystemProfileSnapshot | null> | null = null
@@ -215,7 +220,7 @@ function assertTrustedIpcSender(event: Electron.IpcMainInvokeEvent | Electron.Ip
     !mainWindow ||
     mainWindow.isDestroyed() ||
     event.sender !== mainWindow.webContents ||
-    (event.senderFrame && event.senderFrame !== mainWindow.webContents.mainFrame)
+    event.senderFrame !== mainWindow.webContents.mainFrame
   ) {
     throw new Error('Unauthorized IPC sender')
   }
@@ -229,10 +234,14 @@ function getLogsDirPath(): string {
 }
 
 async function ensureDeviceRecord(persist: boolean): Promise<DeviceIdRecord> {
-  if (cachedDeviceRecord && cachedDeviceRecord.source !== 'fallback_random') {
-    return cachedDeviceRecord
-  }
-  const record = await resolveDeviceId(app.getPath('userData'), { persist })
+  if (cachedDeviceRecord && !persist) return cachedDeviceRecord
+  const revision = loggingConsentRevision
+  const isCurrent = () => revision === loggingConsentRevision && !allowAppQuit
+  const record = await resolveDeviceId(app.getPath('userData'), {
+    // First consent authorizes the probe before the logger can flush its buffer.
+    persist: () => persist && isCurrent(),
+  })
+  if (!isCurrent()) return record
   cachedDeviceRecord = record
   getClientLogger()?.setDeviceId(record.deviceId)
   return record
@@ -293,7 +302,9 @@ async function refreshEngineRuntimeInProfile(): Promise<void> {
     await ensureSystemProfile(false)
     return
   }
-  const engineRuntime = processManager ? await processManager.fetchEngineJson('/health', 2500) : null
+  const engineRuntime = processManager
+    ? await processManager.fetchEngineJson('/health', 2500)
+    : null
   if (!engineRuntime) return
   cachedSystemProfile = {
     ...cachedSystemProfile,
@@ -318,6 +329,8 @@ function buildLoggingStatusSnapshot(): LoggingStatusSnapshot {
   return {
     consent: prefs.consent,
     consentVersion: prefs.consentVersion,
+    logBatchRevision:
+      clientLog?.isEnabled() || clientLog?.getConsent() === 'unset' ? logBatchRevision : null,
     enabled: clientLog ? clientLog.isEnabled() : prefs.enabled,
     level: clientLog ? clientLog.getLevel() : prefs.level,
     deviceId: clientLog?.getDeviceId() ?? existingDevice?.deviceId ?? null,
@@ -569,7 +582,10 @@ ipcMain.handle('open-path-in-finder', async (event, targetPath: unknown) => {
 
   // Never call shell.openPath() on regular files or macOS executable bundles (.app/.pkg/.workflow...);
   // reveal them in Finder/Explorer instead.
-  if (!isDirectory || (process.platform === 'darwin' && MACOS_EXECUTABLE_BUNDLE_RE.test(canonicalPath))) {
+  if (
+    !isDirectory ||
+    (process.platform === 'darwin' && MACOS_EXECUTABLE_BUNDLE_RE.test(canonicalPath))
+  ) {
     shell.showItemInFolder(canonicalPath)
     return { ok: true as const }
   }
@@ -593,7 +609,7 @@ ipcMain.handle('open-external-url', (event, targetUrl: unknown) => {
 
 ipcMain.handle('get-user-settings', async (event) => {
   assertTrustedIpcSender(event)
-  return await readUserSettings()
+  return await readUserSettings({ strict: true })
 })
 
 ipcMain.handle('save-user-settings', async (event, partial: UserSettings) => {
@@ -625,90 +641,82 @@ ipcMain.handle('restart-engine', async (event) => {
 
 // ---- 客户端日志与诊断 IPC ----
 
-ipcMain.on('client-log:batch', (event, entries: unknown, sourceProcess?: unknown) => {
-  try {
-    assertTrustedIpcSender(event)
-  } catch {
-    return
-  }
-  const proc = sourceProcess === 'preload' ? 'preload' : 'renderer'
-  getClientLogger()?.ingestBatch(entries, proc)
-})
+ipcMain.on(
+  'client-log:batch',
+  (event, entries: unknown, sourceProcess: unknown, revision: unknown) => {
+    try {
+      assertTrustedIpcSender(event)
+    } catch {
+      return
+    }
+    if (revision !== logBatchRevision || logClearsInProgress) return
+    const proc = sourceProcess === 'preload' ? 'preload' : 'renderer'
+    getClientLogger()?.ingestBatch(entries, proc)
+  },
+)
 
 ipcMain.handle('logs:get-status', (event) => {
   assertTrustedIpcSender(event)
   return buildLoggingStatusSnapshot()
 })
 
-ipcMain.handle('logs:set-consent', async (event, enabled: unknown) => {
-  assertTrustedIpcSender(event)
-  const allow = Boolean(enabled)
-  const saved = saveLoggingPreferences({
-    consent: allow ? 'enabled' : 'disabled',
-    consentVersion: LOG_CONSENT_VERSION,
-    enabled: allow,
-  })
-  const clientLog = getClientLogger()
-  if (allow) {
-    const device = await ensureDeviceRecord(true)
-    clientLog?.setDeviceId(device.deviceId)
-  }
-  clientLog?.configure({
-    consent: saved.consent,
-    enabled: saved.enabled,
-    level: saved.level,
-  })
-  processManager?.setStderrLoggingEnabled(saved.enabled)
-  if (allow) {
-    void ensureSystemProfile(false)
-  }
-  if (processManager) {
-    await processManager.syncLoggingToEngine({
-      enabled: saved.enabled,
-      level: saved.level,
-      deviceId: clientLog?.getDeviceId(),
-      sessionId: clientLog?.getSessionId(),
+// Serialize updates to the engine and sample the latest state when each runs.
+// A slow device probe or an earlier request must never re-enable revoked logging.
+let loggingSync = Promise.resolve(true)
+let loggingRetry: ReturnType<typeof setTimeout> | undefined
+function syncEngineLogging(pause = false, reopen = false): Promise<boolean> {
+  loggingSync = loggingSync.then(async () => {
+    clearTimeout(loggingRetry)
+    const client = getClientLogger()
+    if (!client || !processManager?.getUrl()) return true // ready will sync the current state
+    const applied = await processManager.syncLoggingToEngine({
+      enabled: !pause && !logClearsInProgress && client.isEnabled(),
+      level: client.getLevel(),
+      deviceId: client.getDeviceId(),
+      sessionId: client.getSessionId(),
+      reopen,
     })
-  }
-  const snapshot = buildLoggingStatusSnapshot()
-  broadcastLoggingState()
-  return snapshot
-})
+    // A busy engine may time out without failing any later health check. Retry
+    // the current preference so a missed revocation cannot last the session.
+    if (!applied && !pause && !allowAppQuit) {
+      loggingRetry = setTimeout(() => void syncEngineLogging(), 3_000)
+      loggingRetry.unref()
+    }
+    return applied
+  })
+  return loggingSync
+}
 
-ipcMain.handle('logs:set-enabled', async (event, enabled: unknown) => {
+async function setLoggingEnabled(
+  event: Electron.IpcMainInvokeEvent,
+  enabled: unknown,
+): Promise<LoggingStatusSnapshot> {
   assertTrustedIpcSender(event)
-  const allow = Boolean(enabled)
+  if (typeof enabled !== 'boolean') throw new TypeError('Invalid logging preference')
   const saved = saveLoggingPreferences({
-    consent: allow ? 'enabled' : 'disabled',
+    consent: enabled ? 'enabled' : 'disabled',
     consentVersion: LOG_CONSENT_VERSION,
-    enabled: allow,
+    enabled,
   })
-  const clientLog = getClientLogger()
-  if (allow) {
-    const device = await ensureDeviceRecord(true)
-    clientLog?.setDeviceId(device.deviceId)
+  const revision = ++loggingConsentRevision
+  if (saved.enabled) {
+    await ensureDeviceRecord(true)
+    if (revision !== loggingConsentRevision || allowAppQuit) return buildLoggingStatusSnapshot()
   }
-  clientLog?.configure({
-    consent: saved.consent,
-    enabled: saved.enabled,
-    level: saved.level,
-  })
-  processManager?.setStderrLoggingEnabled(saved.enabled)
-  if (allow) {
-    void ensureSystemProfile(false)
-  }
-  if (processManager) {
-    await processManager.syncLoggingToEngine({
-      enabled: saved.enabled,
-      level: saved.level,
-      deviceId: clientLog?.getDeviceId(),
-      sessionId: clientLog?.getSessionId(),
-    })
-  }
-  const snapshot = buildLoggingStatusSnapshot()
+  // Revocation must remain synchronous. A level change during the probe also wins.
+  const client = getClientLogger()
+  if (!saved.enabled) logBatchRevision++
+  client?.configure({ consent: saved.consent, enabled: saved.enabled })
+  const closing = processManager?.setStderrLoggingEnabled(saved.enabled && !logClearsInProgress)
   broadcastLoggingState()
-  return snapshot
-})
+  if (client?.isEnabled()) void ensureSystemProfile(false)
+  const [, applied] = await Promise.all([closing, syncEngineLogging()])
+  if (!applied) throw new Error('引擎暂时未响应，正在重试同步日志设置。')
+  return buildLoggingStatusSnapshot()
+}
+
+ipcMain.handle('logs:set-consent', setLoggingEnabled)
+ipcMain.handle('logs:set-enabled', setLoggingEnabled)
 
 ipcMain.handle('logs:set-level', async (event, level: unknown) => {
   assertTrustedIpcSender(event)
@@ -716,48 +724,46 @@ ipcMain.handle('logs:set-level', async (event, level: unknown) => {
     throw new Error('Invalid log level')
   }
   const saved = saveLoggingPreferences({ level })
-  const clientLog = getClientLogger()
-  clientLog?.setLevel(saved.level)
-  if (processManager) {
-    await processManager.syncLoggingToEngine({
-      enabled: saved.enabled,
-      level: saved.level,
-      deviceId: clientLog?.getDeviceId(),
-      sessionId: clientLog?.getSessionId(),
-    })
-  }
-  const snapshot = buildLoggingStatusSnapshot()
+  getClientLogger()?.setLevel(saved.level)
+  const applied = await syncEngineLogging()
   broadcastLoggingState()
-  return snapshot
+  if (!applied) throw new Error('引擎暂时未响应，正在重试同步日志设置。')
+  return buildLoggingStatusSnapshot()
 })
 
 ipcMain.handle('logs:clear', async (event): Promise<ClearLogsResult> => {
   assertTrustedIpcSender(event)
-  const clientLog = getClientLogger()
-  await clientLog?.drain()
-  processManager?.setStderrLoggingEnabled(false)
-  const result = clearLogFiles(getLogsDirPath())
-  if (result.ok && clientLog?.isEnabled()) {
-    processManager?.setStderrLoggingEnabled(true, true)
-    if (cachedSystemProfile) {
-      saveSystemProfileCache(getLogsDirPath(), cachedSystemProfile, clientLog.getDeviceId())
-    }
-    if (processManager) {
-      await processManager.syncLoggingToEngine({
-        enabled: true,
-        level: clientLog.getLevel(),
-        deviceId: clientLog.getDeviceId(),
-        sessionId: clientLog.getSessionId(),
-        reopen: true,
+  const client = getClientLogger()
+  // Windows can refuse deletion while Python or the stderr stream holds a file open.
+  logClearsInProgress++
+  try {
+    const [paused] = await Promise.all([
+      syncEngineLogging(true),
+      processManager?.setStderrLoggingEnabled(false),
+    ])
+    if (!paused) return { ok: false, reason: 'clear_failed', message: '无法暂停引擎日志' }
+    await client?.drain()
+    client?.discardPending()
+    const result = clearLogFiles(getLogsDirPath())
+    if (result.ok && client?.isEnabled()) {
+      if (cachedSystemProfile) {
+        saveSystemProfileCache(getLogsDirPath(), cachedSystemProfile, client.getDeviceId())
+      }
+      client.child('logger').info('logs_cleared', {
+        freedBytes: result.freedBytes,
+        removedFiles: result.removedFiles,
       })
     }
-    clientLog.child('logger').info('logs_cleared', {
-      freedBytes: result.freedBytes,
-      removedFiles: result.removedFiles,
-    })
+    return result
+  } finally {
+    logClearsInProgress--
+    logBatchRevision++
+    if (client?.isEnabled() && !logClearsInProgress) {
+      await processManager?.setStderrLoggingEnabled(true)
+    }
+    await syncEngineLogging(false, true)
+    broadcastLoggingState()
   }
-  broadcastLoggingState()
-  return result
 })
 
 ipcMain.handle('logs:export-bundle', async (event): Promise<ExportDiagnosticsResult> => {
@@ -768,11 +774,7 @@ ipcMain.handle('logs:export-bundle', async (event): Promise<ExportDiagnosticsRes
   const clientLog = getClientLogger()
   // Resolve deviceId (without persisting if logging is currently disabled).
   const device = await ensureDeviceRecord(Boolean(clientLog?.isEnabled()))
-  const stamp = new Date()
-    .toISOString()
-    .replace(/[-:]/g, '')
-    .replace('T', '-')
-    .slice(0, 15)
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
   const shortId = device.deviceId.replace(/^pl-/, '').slice(0, 8)
   const defaultFileName = `PlumeLens-logs-${shortId}-${stamp}.zip`
   const defaultDir = app.getPath('downloads') || app.getPath('desktop')
@@ -791,7 +793,9 @@ ipcMain.handle('logs:export-bundle', async (event): Promise<ExportDiagnosticsRes
     await clientLog?.drain()
     const [profile, dbSummary, userSettings] = await Promise.all([
       ensureSystemProfile(true),
-      processManager ? processManager.fetchEngineJson('/diagnostics/db-summary', 4000) : Promise.resolve(null),
+      processManager
+        ? processManager.fetchEngineJson('/diagnostics/db-summary', 4000)
+        : Promise.resolve(null),
       readUserSettings().catch(() => ({}) as UserSettings),
     ])
     const extraSecrets = [
@@ -847,7 +851,7 @@ ipcMain.handle('open-logs-dir', async (event) => {
  *
  * userData 包含: 鸟摄数据库 (plumelens.db, photos / decisions / archive),
  * 缩略图 (derived/thumbnails),engine 日志 (logs/engine.jsonl 含路径 / EXIF /
- * GPS),用户 settings (amapKey/baiduAk/tencentKey 短期还在 plain text JSON 中)。
+ * GPS),用户 settings (地图密钥通过 safeStorage 加密)。
  * 默认 macOS userData (`~/Library/Application Support/plumelens`) 是 0o755 — 同
  * 物理机其他登录账号(共享 Mac 多用户)能读 db 和日志。0o700 让 group/other
  * 都没有 r/x 权限。
@@ -902,7 +906,9 @@ app.whenReady().then(async () => {
     readyMs: Date.now() - APP_BOOT_STARTED_AT,
   })
   if (loggingPrefs.enabled) {
-    void ensureDeviceRecord(true).then(() => ensureSystemProfile(false))
+    void ensureDeviceRecord(true).then(() => {
+      if (clientLog.isEnabled()) void ensureSystemProfile(false)
+    })
   }
 
   // 监听子进程崩溃与系统休眠/过热信号（排查长任务卡顿或中断）
@@ -1070,6 +1076,8 @@ app.whenReady().then(async () => {
     )
   })
 
+  // Quit can have started while preparing the cache directories.
+  if (allowAppQuit) return
   processManager = new ProcessManager()
 
   // Engine 状态机 IPC：把 process-manager 的内部事件统一翻译成 'engine-status'
@@ -1092,15 +1100,10 @@ app.whenReady().then(async () => {
     sendStatus({ kind: 'ready', url })
     // 兼容老 channel(早期 renderer 还在用)
     sendToMain('backend-ready', url)
-    // 若用户在引擎启动期间开启/切换了日志开关，在此补同步一次并补充 Engine 运行时档案
+    // 每次启动时引擎文件日志默认关闭，直到 READY 才能按当前授权同步。
     const activeLog = getClientLogger()
     if (activeLog) {
-      void processManager?.syncLoggingToEngine({
-        enabled: activeLog.isEnabled(),
-        level: activeLog.getLevel(),
-        deviceId: activeLog.getDeviceId(),
-        sessionId: activeLog.getSessionId(),
-      })
+      void syncEngineLogging()
       if (activeLog.isEnabled()) {
         void refreshEngineRuntimeInProfile()
       }
@@ -1147,7 +1150,7 @@ app.on('window-all-closed', () => {
 })
 
 app.on('activate', () => {
-  if (allowAppQuit) return
+  if (allowAppQuit || !processManager) return
   // macOS 隐藏/最小化后从 Dock 激活时重建窗口；正常关闭已退出进程。
   if (BrowserWindow.getAllWindows().length === 0) {
     createWindow()
@@ -1175,6 +1178,7 @@ app.on('before-quit', (event) => {
           // Destroy this application's windows first so live SSE streams stop
           // holding uvicorn open before its lifespan shutdown can run.
           allowWindowClose = true
+          clearTimeout(loggingRetry)
           for (const window of BrowserWindow.getAllWindows()) window.destroy()
           await processManager?.stop()
           await getClientLogger()?.drain()

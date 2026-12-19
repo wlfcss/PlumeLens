@@ -8,7 +8,13 @@
  * - useDeleteLibrary: 删除
  * - useBuildThumbnails: 构建缩略图
  */
-import { useMutation, useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import {
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+} from '@tanstack/react-query'
 import { useEffect, useRef } from 'react'
 
 import {
@@ -44,7 +50,11 @@ function abortError(): DOMException {
 }
 
 // Every observer sharing the detail key must register the revision it reads.
-function fetchLibraryDetail(id: string, client: QueryClient, signal?: AbortSignal): Promise<LibraryDetail> {
+function fetchLibraryDetail(
+  id: string,
+  client: QueryClient,
+  signal?: AbortSignal,
+): Promise<LibraryDetail> {
   const previous = client.getQueryData<LibraryDetail>(LIBRARY_DETAIL_KEY(id))
   return api.libraryDetail(id, {
     signal,
@@ -64,7 +74,11 @@ function drainLibraryDetailQueue(): void {
   }
 }
 
-function limitedLibraryDetail(id: string, client: QueryClient, signal?: AbortSignal): Promise<LibraryDetail> {
+function limitedLibraryDetail(
+  id: string,
+  client: QueryClient,
+  signal?: AbortSignal,
+): Promise<LibraryDetail> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(abortError())
@@ -291,8 +305,16 @@ export function useImportLibrary() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: (body: ImportLibraryRequest) => api.importLibrary(body),
-    onSuccess: (_data: LibrarySummary) => {
-      qc.invalidateQueries({ queryKey: LIBRARIES_KEY })
+    onSuccess: (data: LibrarySummary) => {
+      // The import response is authoritative even if the list refetch is slow or fails.
+      qc.setQueryData<LibrarySummary[]>(LIBRARIES_KEY, (current = []) => [
+        data,
+        ...current.filter((library) => library.id !== data.id),
+      ])
+      void qc.invalidateQueries({ queryKey: LIBRARIES_KEY })
+      void qc.invalidateQueries({ queryKey: LIBRARY_DETAIL_KEY(data.id) })
+      void qc.invalidateQueries({ queryKey: ['selection', data.id] })
+      void qc.invalidateQueries({ queryKey: ['archive'] })
     },
     onError: () => {
       // 失败时也 invalidate 让前端 useLibraries refetch — 后端可能已经 partial
@@ -335,6 +357,7 @@ export function useRelinkLibrary() {
       )
       qc.invalidateQueries({ queryKey: LIBRARIES_KEY })
       qc.invalidateQueries({ queryKey: LIBRARY_DETAIL_KEY(data.library.id) })
+      void qc.invalidateQueries({ queryKey: ['archive'] })
     },
   })
 }
@@ -349,6 +372,7 @@ export function useDeleteLibrary() {
       qc.removeQueries({ queryKey: LIBRARY_DETAIL_KEY(libraryId) })
       qc.removeQueries({ queryKey: ['selection', libraryId] })
       qc.removeQueries({ queryKey: ['queue-stats', libraryId] })
+      void qc.invalidateQueries({ queryKey: ['archive'] })
       qc.invalidateQueries({ queryKey: LIBRARIES_KEY })
     },
   })

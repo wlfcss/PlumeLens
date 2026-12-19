@@ -24,6 +24,7 @@ import {
   FolderOpen,
   PencilLine,
   RefreshCw,
+  TriangleAlert,
   Trophy,
   X,
 } from 'lucide-react'
@@ -128,9 +129,35 @@ const ERROR_KEYS: Record<string, string> = {
   internal_error: 'export.error.internal',
   selection_changed: 'export.error.selectionChanged',
   source_changed: 'export.error.sourceChanged',
+  all_sources_missing: 'export.error.allSourcesMissing',
   partial_export: 'export.error.partialExport',
   job_interrupted: 'export.error.jobInterrupted',
   snapshot_write_failed: 'export.error.snapshotWriteFailed',
+}
+
+function exportCounts(job: ExportJobSnapshot) {
+  const { result } = job
+  const main = result?.exported_count ?? job.exported ?? 0
+  const companions = result?.companion_count ?? job.companions ?? 0
+  const xmp = result?.xmp_count ?? job.xmp ?? 0
+  const failed = result?.failed_count ?? job.failed ?? 0
+  const selected = result?.selected_count ?? job.total
+  const skipped = result?.skipped_missing ?? job.missing
+  const missing = skipped ?? (job.error?.code === 'all_sources_missing' ? selected : 0)
+  // 旧引擎在全部缺失时也会保存 succeeded 快照。
+  const allMissing = missing > 0 && missing === selected
+
+  // 主文件、RAW 同伴和 XMP 可属于同一张照片。取消或中断时只统计已处理的照片。
+  const processed =
+    job.status === 'succeeded'
+      ? (result?.selected_count ?? job.processed ?? job.total)
+      : job.processed
+  const completed = allMissing
+    ? 0
+    : processed == null || skipped == null
+      ? Math.max(main, companions, xmp)
+      : Math.max(0, processed - missing - failed)
+  return { main, companions, xmp, failed, missing, completed, allMissing }
 }
 
 /**
@@ -338,9 +365,12 @@ export function ExportDrawer({
         setPhase('running')
         return
       }
+      // A terminal frame must win over any older progress or cancellation response.
+      jobIdRef.current = null
       teardownStream()
       setResult(snapshot.result)
-      if (snapshot.status === 'succeeded') {
+      const allMissing = snapshot.status === 'succeeded' && exportCounts(snapshot).allMissing
+      if (snapshot.status === 'succeeded' && !allMissing) {
         setPhase('succeeded')
         setError(null)
       } else if (snapshot.status === 'cancelled') {
@@ -349,7 +379,11 @@ export function ExportDrawer({
       } else {
         setPhase('failed')
         setCollapsed(false)
-        setError(describeError(snapshot.error, t('export.status.error')))
+        setError(
+          allMissing
+            ? t('export.error.allSourcesMissing')
+            : describeError(snapshot.error, t('export.status.error')),
+        )
       }
     },
     [describeError, t, teardownStream],
@@ -370,18 +404,14 @@ export function ExportDrawer({
         unsubscribeRef.current = window.plumelens.engineSseSubscribe(
           `/export/jobs/${jobId}/events`,
           (bridgeEvent) => {
+            if (jobIdRef.current !== jobId) return
             if (bridgeEvent.type === 'message') {
               handleFrame(bridgeEvent.data)
               return
             }
             if (bridgeEvent.type === 'error') {
+              // The recovery effect starts its first read immediately.
               setStreamLost(true)
-              // 后端在终态帧之后主动收流,桥会以 error 事件收尾 —— 这是正常结束。
-              // 无论是正常收流还是真断线,都回查一次快照对齐状态,不让 UI 永远转圈。
-              void api
-                .exportJobSnapshot(jobId)
-                .then(applySnapshot)
-                .catch((e: unknown) => logger.warn('导出快照回查失败:', e))
             }
           },
         )
@@ -407,10 +437,6 @@ export function ExportDrawer({
             es.close()
             if (streamCancelled) return
             setStreamLost(true)
-            void api
-              .exportJobSnapshot(jobId)
-              .then(applySnapshot)
-              .catch((e: unknown) => logger.warn('导出快照回查失败:', e))
           }
         })
         .catch((e: unknown) => {
@@ -437,7 +463,10 @@ export function ExportDrawer({
         applySnapshot(snapshot)
         if (snapshot.status !== 'running') return
       } catch (err) {
+        if (cancelled || jobIdRef.current !== id) return
         if (err instanceof ApiError && err.status === 404) {
+          jobIdRef.current = null
+          teardownStream()
           setPhase('failed')
           setCollapsed(false)
           setError(t('export.error.jobInterrupted'))
@@ -455,7 +484,7 @@ export function ExportDrawer({
       cancelled = true
       if (timer) clearTimeout(timer)
     }
-  }, [applySnapshot, phase, streamLost, t])
+  }, [applySnapshot, phase, streamLost, t, teardownStream])
 
   const toggleGrade = (grade: PhotoGrade) => {
     setGrades((current) =>
@@ -490,8 +519,8 @@ export function ExportDrawer({
     const exportOptions: ExportOptionsSnapshot = {
       scope,
       grades: [...grades],
-      min: min !== null && Number.isFinite(min) ? min : null,
-      max: max !== null && Number.isFinite(max) ? max : null,
+      min: scope === 'library' && min !== null && Number.isFinite(min) ? min : null,
+      max: scope === 'library' && max !== null && Number.isFinite(max) ? max : null,
       layout,
       contentMode,
       formats: [...formats],
@@ -609,6 +638,7 @@ export function ExportDrawer({
     try {
       await api.cancelExportJob(jobId)
     } catch (err) {
+      if (jobIdRef.current !== jobId) return
       setCancelRequested(false)
       const fallback = err instanceof Error ? err.message : String(err)
       setError(describeError(parseExportError(err), fallback))
@@ -653,12 +683,20 @@ export function ExportDrawer({
     phase === 'idle' &&
     !controlsLocked,
   )
+  const counts = job && job.status !== 'running' ? exportCounts(job) : null
+  const hasMissing = (counts?.missing ?? 0) > 0
+  const partial = phase === 'succeeded' && hasMissing
+  const summaryText = counts
+    ? t(hasMissing ? 'export.summary.withMissing' : 'export.summary.completed', counts)
+    : running || phase === 'idle'
+      ? t('export.summary.count', { count: exportPhotos.length })
+      : null
   const statusText = running
     ? cancelRequested
       ? t('export.cancelling')
       : t('export.status.running')
     : phase === 'succeeded'
-      ? t('export.status.success')
+      ? t(partial ? 'export.status.missing' : 'export.status.success')
       : phase === 'cancelled'
         ? t('export.status.cancelled')
         : phase === 'failed'
@@ -671,12 +709,12 @@ export function ExportDrawer({
   // phase 值与既有的 .export-status--* 配色类名不同名,这里做一次映射,避免改动样式表。
   const statusTone = running
     ? 'running'
-    : phase === 'succeeded'
-      ? 'success'
-      : phase === 'failed'
-        ? 'error'
-        : phase === 'cancelled'
-          ? 'cancelled'
+    : partial || phase === 'cancelled'
+      ? 'cancelled'
+      : phase === 'succeeded'
+        ? 'success'
+        : phase === 'failed'
+          ? 'error'
           : 'idle'
 
   const allPresets = useMemo(() => [...BUILTIN_EXPORT_PRESETS, ...customPresets], [customPresets])
@@ -691,6 +729,8 @@ export function ExportDrawer({
         >
           {running ? (
             <RefreshCw className="h-4 w-4 animate-spin" />
+          ) : hasMissing ? (
+            <TriangleAlert className="h-4 w-4" />
           ) : phase === 'succeeded' ? (
             <Check className="h-4 w-4" />
           ) : (
@@ -698,10 +738,10 @@ export function ExportDrawer({
           )}
           <span>
             <strong>{statusText}</strong>
-            <small>
+            <small title={counts ? (summaryText ?? undefined) : undefined}>
               {running && job
                 ? t('export.progress.photos', { processed: job.processed, total: job.total })
-                : t('export.summary.count', { count: exportPhotos.length })}
+                : summaryText}
             </small>
           </span>
         </button>
@@ -1167,13 +1207,15 @@ export function ExportDrawer({
           />
         </div>
 
-        <div className="export-result-count">
-          {t('export.summary.count', { count: exportPhotos.length })}
-        </div>
+        {summaryText ? <div className="export-result-count">{summaryText}</div> : null}
 
         <div className={cn('export-status', `export-status--${statusTone}`)}>
           {running ? <RefreshCw className="h-4 w-4 animate-spin" /> : null}
-          {phase === 'succeeded' ? <Check className="h-4 w-4" /> : null}
+          {partial ? (
+            <TriangleAlert className="h-4 w-4" />
+          ) : phase === 'succeeded' ? (
+            <Check className="h-4 w-4" />
+          ) : null}
           {phase === 'idle' ? <Clock3 className="h-4 w-4" /> : null}
           {phase === 'failed' || phase === 'cancelled' ? <X className="h-4 w-4" /> : null}
           <span>{statusText}</span>
@@ -1203,17 +1245,14 @@ export function ExportDrawer({
           </div>
         ) : null}
 
-        {result ? (
+        {result && counts ? (
           <div className="export-output">
             <small>{t('export.result.output')}</small>
             <p title={result.output_dir}>{result.output_dir}</p>
             <small>
-              {t('export.result.stats', {
-                companions: result.companion_count,
-                exported: result.exported_count,
-                failed: result.failed_count,
-                xmp: result.xmp_count ?? 0,
-              })}
+              {counts.main === counts.completed
+                ? t('export.result.stats', { ...counts, exported: counts.main })
+                : t('export.result.fileStats', counts)}
             </small>
             {phase === 'cancelled' ? <small>{t('export.result.cancelledHint')}</small> : null}
           </div>

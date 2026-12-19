@@ -13,14 +13,7 @@ import type {
 
 type SpeciesCatalogItem = ReturnType<typeof listAllSpecies>[number]
 type MapRegionId =
-  | 'northeast'
-  | 'north'
-  | 'east'
-  | 'central'
-  | 'south'
-  | 'southwest'
-  | 'northwest'
-  | 'qinghaiTibet'
+  'northeast' | 'north' | 'east' | 'central' | 'south' | 'southwest' | 'northwest' | 'qinghaiTibet'
 
 export interface ArchiveMapPin {
   id: string
@@ -475,65 +468,72 @@ const chinaMapRegionById = new Map<MapRegionId, (typeof chinaMapRegions)[number]
 
 function gpsScalarToNumber(value: unknown): number | null {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null
-  if (typeof value === 'string' && value.trim()) {
+  if (typeof value === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) {
     const parsed = Number(value)
     return Number.isFinite(parsed) ? parsed : null
   }
-  if (Array.isArray(value) && value.length === 2) {
-    const numerator = gpsScalarToNumber(value[0])
-    const denominator = gpsScalarToNumber(value[1])
-    if (numerator !== null && denominator !== null && denominator !== 0) {
-      return numerator / denominator
-    }
-  }
-  if (typeof value === 'object' && value !== null) {
-    const rational = value as { numerator?: unknown; denominator?: unknown }
-    const numerator = gpsScalarToNumber(rational.numerator)
-    const denominator = gpsScalarToNumber(rational.denominator)
-    if (numerator !== null && denominator !== null && denominator !== 0) {
-      return numerator / denominator
-    }
-  }
-  return null
+  if (!value || typeof value !== 'object') return null
+  if (Array.isArray(value) && value.length !== 2) return null
+  const rational = value as { numerator?: unknown; denominator?: unknown }
+  const numerator = gpsScalarToNumber(Array.isArray(value) ? value[0] : rational.numerator)
+  const denominator = gpsScalarToNumber(Array.isArray(value) ? value[1] : rational.denominator)
+  if (numerator === null || denominator === null || denominator === 0) return null
+  const result = numerator / denominator
+  return Number.isFinite(result) ? result : null
 }
 
-function gpsPartToDecimal(value: unknown): number | null {
-  if (Array.isArray(value) && value.length >= 3) {
-    const degree = gpsScalarToNumber(value[0])
-    const minute = gpsScalarToNumber(value[1])
-    const second = gpsScalarToNumber(value[2])
-    if (degree !== null && minute !== null && second !== null) {
-      return degree + minute / 60 + second / 3600
-    }
+function gpsCoordinate(value: unknown, ref: unknown, axis: 'lat' | 'lon'): number | null {
+  const direction = typeof ref === 'string' ? ref.trim().toUpperCase() : ''
+  if (axis === 'lat' ? !['N', 'S'].includes(direction) : !['E', 'W'].includes(direction)) {
+    return null
   }
-  return gpsScalarToNumber(value)
-}
-
-function gpsCoordinateToDecimal(value: unknown, ref: unknown): number | null {
-  const decimal = gpsPartToDecimal(value)
-  if (decimal === null) return null
-  const direction = String(ref ?? '').toUpperCase()
+  const dms = Array.isArray(value) && value.length === 3
+  const degree = gpsScalarToNumber(dms ? value[0] : value)
+  const minute = dms ? gpsScalarToNumber(value[1]) : 0
+  const second = dms ? gpsScalarToNumber(value[2]) : 0
+  if (
+    degree === null ||
+    degree < 0 ||
+    minute === null ||
+    minute < 0 ||
+    minute >= 60 ||
+    second === null ||
+    second < 0 ||
+    second >= 60
+  )
+    return null
+  const decimal = degree + minute / 60 + second / 3600
+  if (decimal > (axis === 'lat' ? 90 : 180)) return null
   return direction === 'S' || direction === 'W' ? -decimal : decimal
+}
+
+/** Same EXIF identity and validity rules as engine.services.gps. */
+export function extractPhotoLocation(
+  exif: Record<string, unknown> | null | undefined,
+): { lat: number; lon: number; alt: number | null } | null {
+  if (!exif) return null
+  const raw =
+    exif.GPSInfo && typeof exif.GPSInfo === 'object' && !Array.isArray(exif.GPSInfo)
+      ? exif.GPSInfo
+      : Object.hasOwn(exif, 'GPSLatitude') && Object.hasOwn(exif, 'GPSLongitude')
+        ? exif
+        : null
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const gps = raw as Record<string, unknown>
+  const get = (name: string, key: string) => (Object.hasOwn(gps, name) ? gps[name] : gps[key])
+  const lat = gpsCoordinate(get('GPSLatitude', '2'), get('GPSLatitudeRef', '1'), 'lat')
+  const lon = gpsCoordinate(get('GPSLongitude', '4'), get('GPSLongitudeRef', '3'), 'lon')
+  if (lat === null || lon === null || (Math.abs(lat) < 0.001 && Math.abs(lon) < 0.001)) return null
+  const altitude = gpsScalarToNumber(get('GPSAltitude', '6'))
+  const belowSeaLevel = gpsScalarToNumber(get('GPSAltitudeRef', '5')) === 1
+  return { lat, lon, alt: altitude !== null && belowSeaLevel ? -altitude : altitude }
 }
 
 export function extractPhotoGps(
   exif: Record<string, unknown> | null | undefined,
 ): { lat: number; lon: number } | null {
-  if (!exif) return null
-  const gpsInfo =
-    typeof exif.GPSInfo === 'object' && exif.GPSInfo !== null
-      ? (exif.GPSInfo as Record<string, unknown>)
-      : exif
-  const lat = gpsCoordinateToDecimal(
-    gpsInfo.GPSLatitude ?? gpsInfo['GPSLatitude'] ?? gpsInfo['2'],
-    gpsInfo.GPSLatitudeRef ?? gpsInfo['GPSLatitudeRef'] ?? gpsInfo['1'],
-  )
-  const lon = gpsCoordinateToDecimal(
-    gpsInfo.GPSLongitude ?? gpsInfo['GPSLongitude'] ?? gpsInfo['4'],
-    gpsInfo.GPSLongitudeRef ?? gpsInfo['GPSLongitudeRef'] ?? gpsInfo['3'],
-  )
-  if (lat === null || lon === null) return null
-  return { lat, lon }
+  const location = extractPhotoLocation(exif)
+  return location && { lat: location.lat, lon: location.lon }
 }
 
 function gpsToChinaMapPoint(lat: number, lon: number): { x: number; y: number } | null {

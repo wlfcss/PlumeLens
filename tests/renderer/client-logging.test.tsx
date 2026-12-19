@@ -7,7 +7,15 @@
  * - Renderer logger batching & repeat-flood throttling
  * - LoggingConsentModal first-run Chinese prompt UI
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { inflateRawSync } from 'zlib'
@@ -26,7 +34,12 @@ import {
   getLogsStorageStats,
 } from '../../electron/log-diagnostics'
 import { buildZipArchive, buildZipArchiveAsync } from '../../electron/zip-writer'
-import { __resetRendererLoggerForTests, createLogger, flushRendererLogs } from '@/lib/logger'
+import {
+  __resetRendererLoggerForTests,
+  createLogger,
+  flushRendererLogs,
+  installGlobalErrorLogging,
+} from '@/lib/logger'
 import { LoggingConsentModal } from '@/components/logging-consent-modal'
 
 const tempDirs: string[] = []
@@ -103,9 +116,56 @@ describe('device-id and filename anonymization', () => {
     expect(rec1.deviceId).toBe(rec2.deviceId)
     expect(rec1.source).toBe('macos_ioreg')
   })
+
+  it('rechecks consent after an asynchronous device probe before persisting its result', async () => {
+    const userData = makeTempDir()
+    let allowed = true
+    const result = resolveDeviceId(userData, {
+      probe: async () => ({ raw: 'TEST-ID', source: 'macos_ioreg' }),
+      persist: () => allowed,
+    })
+    allowed = false
+    await result
+    expect(existsSync(join(userData, 'device-id.json'))).toBe(false)
+  })
 })
 
 describe('log redactor', () => {
+  it('removes GPS, folder paths and standalone names from metadata and legacy log lines', () => {
+    const meta = {
+      latitude: 31.123456,
+      gpsLongitude: 120.98765,
+      root_path: '/Volumes/Photo Drive/Private Trip',
+      file_name: 'Secret bird 001.CR3',
+      url: 'https://example.invalid/?location=120.98765,31.123456',
+      status: 201,
+    }
+    const entry = sanitizeLogEntry({
+      ts: '2026-11-24T15:00:00.000Z',
+      level: 'info',
+      deviceId: 'device',
+      sessionId: 'session',
+      process: 'main',
+      scope: 'log',
+      category: 'general',
+      event: 'scan',
+      meta,
+    })
+    for (const line of [JSON.stringify(entry.meta), redactText(JSON.stringify(meta))]) {
+      expect(line).not.toMatch(/31\.123456|120\.98765|Photo Drive|Private Trip|Secret bird/)
+      expect(JSON.parse(line).status).toBe(201)
+    }
+  })
+
+  it('preserves a diagnostic URL while hiding locations and loose photo names', () => {
+    const text = redactText(
+      'https://example.invalid/geocode?location=120,31&format=json file=IMG_1234.NEF',
+    )
+    expect(text).toContain('https://example.invalid/geocode?location=[REDACTED]&format=json')
+    expect(text).not.toContain('IMG_1234')
+    expect(redactText(text)).toBe(text)
+  })
+
   it('redacts tokens, map API keys, homedir, and photo paths', () => {
     const deviceId = 'pl-abcdef0123456789abcdef01'
     const raw =
@@ -281,6 +341,66 @@ describe('ClientLogger lifecycle, consent, rotation, and crash dumps', () => {
 })
 
 describe('ZIP builder and diagnostics bundle export', () => {
+  it('limits cleanup, statistics and both exports to real log files in the log directory', async () => {
+    const userDataDir = makeTempDir()
+    const logsDir = join(userDataDir, 'logs')
+    const otherDir = join(userDataDir, 'other')
+    mkdirSync(logsDir)
+    mkdirSync(otherDir)
+    symlinkSync(otherDir, join(logsDir, 'crash'), 'junction')
+    const external = join(otherDir, 'client-123.txt')
+    writeFileSync(external, 'unrelated')
+    writeFileSync(join(logsDir, 'client.jsonl'), 'owned')
+    expect(getLogsStorageStats(logsDir)).toEqual({ fileCount: 1, crashCount: 0, totalBytes: 5 })
+    const outputPath = join(userDataDir, 'bundle.zip')
+    for (const build of [buildAndWriteDiagnosticsZip, buildAndWriteDiagnosticsZipAsync]) {
+      await build({
+        outputPath,
+        logsDir,
+        userDataDir,
+        deviceId: 'device',
+        sessionId: 'session',
+        loggingEnabled: false,
+        profile: null,
+        dbSummary: null,
+      })
+      const entries = readZipEntries(readFileSync(outputPath))
+      expect(entries.has('crash/client-123.txt')).toBe(false)
+      expect(entries.has('logs/client.jsonl')).toBe(true)
+    }
+    expect(clearLogFiles(logsDir)).toEqual({ ok: true, freedBytes: 5, removedFiles: 1 })
+    expect(readFileSync(external, 'utf8')).toBe('unrelated')
+  })
+
+  it('keeps the latest scan records when the rotated log alone fills the history limit', async () => {
+    const userDataDir = makeTempDir()
+    const logsDir = join(userDataDir, 'logs')
+    mkdirSync(logsDir)
+    const scan = (id: number) => JSON.stringify({ event: 'library_scan_done', id })
+    writeFileSync(
+      join(logsDir, 'engine.jsonl.1'),
+      Array.from({ length: 20 }, (_, i) => scan(i)).join('\n'),
+    )
+    writeFileSync(join(logsDir, 'engine.jsonl'), scan(20))
+    const outputPath = join(userDataDir, 'bundle.zip')
+    for (const build of [buildAndWriteDiagnosticsZip, buildAndWriteDiagnosticsZipAsync]) {
+      await build({
+        outputPath,
+        logsDir,
+        userDataDir,
+        deviceId: 'device',
+        sessionId: 'session',
+        loggingEnabled: false,
+        profile: null,
+        dbSummary: null,
+      })
+      const entries = readZipEntries(readFileSync(outputPath))
+      const { recentScans } = JSON.parse(entries.get('task-metrics-summary.json')!)
+      expect(recentScans).toHaveLength(20)
+      expect(recentScans.at(-1).id).toBe(20)
+    }
+  })
+
   it('builds a valid ZIP archive and exports redacted logs, summaries, and metrics', () => {
     const userDataDir = makeTempDir()
     const logsDir = join(userDataDir, 'logs')
@@ -401,13 +521,29 @@ describe('ZIP builder and diagnostics bundle export', () => {
 })
 
 describe('renderer logger batching and throttling', () => {
-  it('flushes errors immediately and throttles repeated non-error floods', () => {
+  it('flushes errors immediately and throttles repeated non-error floods', async () => {
     const logBatch = vi.fn()
     const prev = window.plumelens
-    window.plumelens = { ...(prev ?? ({} as NonNullable<typeof prev>)), logBatch }
+    const initial = Promise.withResolvers<{ logBatchRevision: number }>()
+    const onLoggingStateChanged = vi.fn()
+    window.plumelens = {
+      ...(prev ?? ({} as NonNullable<typeof prev>)),
+      logBatch,
+      getLoggingStatus: vi.fn().mockReturnValue(initial.promise),
+      onLoggingStateChanged,
+    }
 
     try {
+      installGlobalErrorLogging()
       const log = createLogger('sse')
+      log.info('unknown_status')
+      const update = onLoggingStateChanged.mock.calls[0]![0]
+      update({ logBatchRevision: null })
+      initial.resolve({ logBatchRevision: 0 })
+      await initial.promise
+      log.error('disabled_after_stale_initial_read')
+      expect(logBatch).not.toHaveBeenCalled()
+      update({ logBatchRevision: 1 })
       for (let i = 0; i < 12; i += 1) {
         log.warn('stream_retry', { attempt: i })
       }
@@ -418,6 +554,7 @@ describe('renderer logger batching and throttling', () => {
 
       log.error('fatal_render_crash', { route: 'selection' }, new Error('boom'))
       expect(logBatch).toHaveBeenCalledTimes(2)
+      expect(logBatch.mock.calls[1]?.[1]).toBe(1)
     } finally {
       window.plumelens = prev
     }

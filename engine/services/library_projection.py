@@ -30,13 +30,19 @@ from engine.api.schemas.library import (
 from engine.core.database import Database
 from engine.pipeline.models import StageOutcome
 from engine.services.decisions import (
+    EMPTY_BIRD_BOX,
     SpeciesOverride,
     SpeciesOverrideRecord,
+    box_iou,
+    detection_box,
+    detection_layout,
     list_species_overrides,
+    match_species_override_indices,
 )
 from engine.services.geo_constants import UNRESOLVED_COUNTRY
 
 ProjectedPhoto = PhotoRow | PhotoSummary
+_iou_tuple = box_iou
 _SUMMARY_EXIF_KEYS = (
     "ExposureTime",
     "FNumber",
@@ -55,9 +61,7 @@ _SUMMARY_CANDIDATE_KEYS = (
 )
 
 
-def persisted_best_detection_index(
-    detections: Sequence[dict[str, Any]], best: object
-) -> int:
+def persisted_best_detection_index(detections: Sequence[dict[str, Any]], best: object) -> int:
     """Use the pipeline's saved choice, with score ordering for legacy rows."""
     if isinstance(best, dict):
         for index, detection in enumerate(detections):
@@ -117,6 +121,19 @@ def _parse_time_seconds(value: str) -> float | None:
         return datetime.fromisoformat(normalized).timestamp()
     except Exception:
         return None
+
+
+def resolve_shot_at(exif: Mapping[str, object] | None, fallback: str) -> str:
+    """Prefer captured time over file modification and import time."""
+    dto = exif.get("DateTimeOriginal") if exif else None
+    if isinstance(dto, str) and dto:
+        captured = dto.strip()
+        if len(captured) >= 10 and captured[4] == captured[7] == ":":
+            captured = captured.replace(":", "-", 2)
+        captured = captured.replace(" ", "T", 1)
+        if _parse_time_seconds(captured) is not None:
+            return captured
+    return fallback
 
 
 def _candidate_sci(candidate: Mapping[str, object]) -> str | None:
@@ -225,109 +242,34 @@ def _group_span_seconds(photos: Sequence[ProjectedPhoto]) -> float | None:
     return max(values) - min(values)
 
 
-def _iou_tuple(
-    a: tuple[float, float, float, float],
-    b: tuple[float, float, float, float],
-) -> float:
-    """IoU between two (x1, y1, x2, y2) bboxes (原图像素坐标系)。"""
-    inter_x1 = max(a[0], b[0])
-    inter_y1 = max(a[1], b[1])
-    inter_x2 = min(a[2], b[2])
-    inter_y2 = min(a[3], b[3])
-    inter_w = max(0.0, inter_x2 - inter_x1)
-    inter_h = max(0.0, inter_y2 - inter_y1)
-    inter = inter_w * inter_h
-    if inter <= 0:
-        return 0.0
-    area_a = (a[2] - a[0]) * (a[3] - a[1])
-    area_b = (b[2] - b[0]) * (b[3] - b[1])
-    union = area_a + area_b - inter
-    if union <= 0:
-        return 0.0
-    return inter / union
-
-
-# bird_index 不再是稳定 ID（IoU dedup / pipeline_version bump 让 detections 数组重排
-# 会让旧 bird_index 错配到另一只鸟），改为 bbox IoU 匹配。0.3 是宽松阈值 — 用户标注
-# 后再次分析,bbox 微调（不同 letterbox / 阈值）也能匹配上;真正不同的鸟 IoU 通常 < 0.2。
-SPECIES_OVERRIDE_MATCH_IOU = 0.3
-
-
 def _match_overrides_to_detections(
     detections_raw: list[dict],
     overrides: list[SpeciesOverrideRecord],
 ) -> dict[int, SpeciesOverride]:
-    """对每个 detection 找最匹配的 manual species override。
-
-    匹配策略（按优先级）:
-    1. bbox IoU >= SPECIES_OVERRIDE_MATCH_IOU 的 override（贪心 one-to-one,按
-       conf 隐式 — 实际是按 detection 顺序处理）
-    2. fallback：老数据（bbox=NULL）按 bird_index 直接匹配,但仅在该 detection_index
-       未被 IoU 占用时
-
-    返回 {detection_index: SpeciesOverride}。未匹配的 override silent 忽略（避免
-    错配到其他鸟）。
-    """
-    matched: dict[int, SpeciesOverride] = {}
-    used_overrides: set[int] = set()
-
-    detection_bboxes: list[tuple[float, float, float, float] | None] = []
-    for d in detections_raw:
-        bbox = d.get("bbox") or {}
-        try:
-            detection_bboxes.append(
-                (
-                    float(bbox.get("x1", 0)),
-                    float(bbox.get("y1", 0)),
-                    float(bbox.get("x2", 0)),
-                    float(bbox.get("y2", 0)),
-                )
-            )
-        except Exception:
-            detection_bboxes.append(None)
-
-    # Pass 1: bbox IoU 匹配（贪心 — 对每个 detection 找当前还能用的最高 IoU override）
-    for det_idx, det_bbox in enumerate(detection_bboxes):
-        if det_bbox is None:
+    """Share the exact same box assignment with species edits and clears."""
+    if not overrides:
+        return {}
+    detections = {i: detection_box(bird) for i, bird in enumerate(detections_raw)}
+    layout = detection_layout(detections)
+    by_index: dict[int, SpeciesOverrideRecord] = {}
+    for record in overrides:
+        if "excluded_layouts" in record and layout in record["excluded_layouts"]:
             continue
-        best_iou = 0.0
-        best_override_idx: int | None = None
-        for ov_idx, ov in enumerate(overrides):
-            if ov_idx in used_overrides:
-                continue
-            ov_bbox = ov["bbox"]
-            if ov_bbox is None:
-                continue
-            iou = _iou_tuple(det_bbox, ov_bbox)
-            if iou > best_iou:
-                best_iou = iou
-                best_override_idx = ov_idx
-        if best_iou >= SPECIES_OVERRIDE_MATCH_IOU and best_override_idx is not None:
-            ov = overrides[best_override_idx]
-            matched[det_idx] = {
-                "canonical_sci": ov["canonical_sci"],
-                "canonical_zh": ov["canonical_zh"],
-                "canonical_en": ov["canonical_en"],
-            }
-            used_overrides.add(best_override_idx)
-
-    # Pass 2: 老数据 fallback — bbox=NULL 的 override 按 bird_index 直接匹配,
-    # 但仅在该 detection_index 还没被 IoU 占用时
-    for ov_idx, ov in enumerate(overrides):
-        if ov_idx in used_overrides:
-            continue
-        if ov["bbox"] is not None:
-            continue  # 新数据 + 没匹配上 → silent 忽略,避免错配
-        bi = ov["bird_index"]
-        if 0 <= bi < len(detections_raw) and bi not in matched:
-            matched[bi] = {
-                "canonical_sci": ov["canonical_sci"],
-                "canonical_zh": ov["canonical_zh"],
-                "canonical_en": ov["canonical_en"],
-            }
-            used_overrides.add(ov_idx)
-
-    return matched
+        key = record["bird_index"]
+        if key not in by_index or record["bbox"] is not None:
+            by_index[key] = record
+    matches = match_species_override_indices(
+        detections,
+        {key: record["bbox"] for key, record in by_index.items()},
+    )
+    return {
+        index: {
+            "canonical_sci": by_index[key]["canonical_sci"],
+            "canonical_zh": by_index[key]["canonical_zh"],
+            "canonical_en": by_index[key]["canonical_en"],
+        }
+        for index, key in matches.items()
+    }
 
 
 def _apply_effective_species(
@@ -639,9 +581,9 @@ _SELECT_PHOTO_PROJECTION = (
     "LEFT JOIN analysis_results ar ON ar.photo_id = p.id AND ar.is_active = 1 "
     "AND ar.input_revision = p.input_revision "
     "LEFT JOIN photo_decisions pd ON pd.photo_id = p.id "
-    # A photo can have historical task rows. Only the latest gives its status.
+    # Failures from a previous input must not hide a replacement awaiting analysis.
     "LEFT JOIN task_queue tq ON tq.rowid = ("
-    "    SELECT MAX(rowid) FROM task_queue WHERE photo_id = p.id"
+    "    SELECT MAX(rowid) FROM task_queue WHERE photo_id=p.id AND input_revision=p.input_revision"
     ") "
 )
 _PHOTO_PROJECTION_ORDER = "ORDER BY p.file_mtime ASC, p.id ASC"
@@ -729,16 +671,15 @@ async def read_library_projection_inputs(
                 raise LibraryProjectionNotFound(library_id)
         sql = _SELECT_PHOTO_PROJECTION + f"WHERE p.library_id = ? {_PHOTO_PROJECTION_ORDER}"
         params: tuple[object, ...] = (library_id,)
-        if limit is not None:
+        paginated = limit is not None or offset > 0
+        if paginated:
             sql += " LIMIT ? OFFSET ?"
-            params = (library_id, limit, offset)
+            params = (library_id, limit if limit is not None else -1, offset)
         async with conn.execute(sql, params) as cur:
             rows = list(await cur.fetchall())
 
-        context_rows = (
-            await _expand_scene_rows(conn, library_id, rows) if limit is not None else rows
-        )
-        override_photo_ids = [str(row["id"]) for row in context_rows] if limit is not None else None
+        context_rows = await _expand_scene_rows(conn, library_id, rows) if paginated else rows
+        override_photo_ids = [str(row["id"]) for row in context_rows] if paginated else None
         species_overrides = await list_species_overrides(
             db, library_id, override_photo_ids, connection=conn
         )
@@ -824,8 +765,7 @@ async def load_library_photos_by_ids(
             chunk = unique_ids[start : start + 500]
             placeholders = ",".join("?" for _ in chunk)
             async with conn.execute(
-                _SELECT_PHOTO_PROJECTION
-                + f"WHERE p.library_id = ? AND p.id IN ({placeholders})",
+                _SELECT_PHOTO_PROJECTION + f"WHERE p.library_id = ? AND p.id IN ({placeholders})",
                 (library_id, *chunk),
             ) as cur:
                 for row in await cur.fetchall():
@@ -875,13 +815,6 @@ def project_library_photos(
             }
         return compact or None
 
-    def _resolve_shot_at(row: Row, exif: dict[str, Any] | None) -> str:
-        """Prefer captured time over file modification and import time."""
-        dto = exif.get("DateTimeOriginal") if exif else None
-        if isinstance(dto, str) and dto:
-            return dto.replace(":", "-", 2).replace(" ", "T")
-        return str(row["file_mtime"] or row["created_at"])
-
     def _display_species(
         detection: dict,
         override: SpeciesOverride | None,
@@ -929,13 +862,14 @@ def project_library_photos(
         is_best: bool,
         compact: bool,
     ) -> BirdDetectionDetail | BirdDetectionSummary:
-        bbox_d = detection.get("bbox") or {}
+        box = detection_box(detection)
+        x1, y1, x2, y2 = box or EMPTY_BIRD_BOX
         bbox = {
-            "x1": float(bbox_d.get("x1", 0)),
-            "y1": float(bbox_d.get("y1", 0)),
-            "x2": float(bbox_d.get("x2", 0)),
-            "y2": float(bbox_d.get("y2", 0)),
-            "confidence": float(bbox_d.get("confidence", 0)),
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "confidence": float(detection["bbox"].get("confidence", 0)) if box else 0.0,
         }
         pose: dict | None = None
         pose_d = detection.get("pose")
@@ -1128,7 +1062,7 @@ def project_library_photos(
         )
         effective_species = (
             best.species
-            if best and best.species
+            if best is not None
             else (str(r["species"]) if r["species"] is not None else None)
         )
         effective_species_latin = best.species_latin if best else model_species_latin
@@ -1185,7 +1119,7 @@ def project_library_photos(
             district=(str(r["district"]) if r["district"] is not None else None),
             place=(str(r["place"]) if r["place"] is not None else None),
             created_at=str(r["created_at"]),
-            shot_at=_resolve_shot_at(r, exif),
+            shot_at=resolve_shot_at(exif, str(r["file_mtime"] or r["created_at"])),
             scene_id=(int(r["scene_id"]) if r["scene_id"] is not None else None),
             pipeline_version=(
                 str(r["pipeline_version"]) if r["pipeline_version"] is not None else None

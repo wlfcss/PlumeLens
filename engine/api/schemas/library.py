@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from enum import StrEnum
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from engine.pipeline.models import StageOutcome
 
@@ -40,10 +40,19 @@ class LibraryStatus(StrEnum):
     ERROR = "error"
 
 
+def _validate_library_root(path: str) -> str:
+    if not path.strip() or "\x00" in path:
+        raise ValueError("A valid folder path is required")
+    return path
+
+
+LibraryRoot = Annotated[str, AfterValidator(_validate_library_root)]
+
+
 class ImportLibraryRequest(BaseModel):
     """Request body for POST /library/import."""
 
-    root_path: str = Field(..., description="Absolute path to the folder to import")
+    root_path: LibraryRoot = Field(..., description="Absolute path to the folder to import")
     display_name: str | None = Field(
         default=None,
         description="Optional display name; defaults to the folder's base name",
@@ -65,7 +74,9 @@ class UpdateLibraryRequest(BaseModel):
 class RelinkLibraryRequest(BaseModel):
     """Request body for POST /library/{id}/relink."""
 
-    root_path: str = Field(..., description="New absolute path for a moved/renamed library folder")
+    root_path: LibraryRoot = Field(
+        ..., description="New absolute path for a moved/renamed library folder"
+    )
 
 
 class LibrarySummary(BaseModel):

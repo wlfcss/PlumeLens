@@ -25,12 +25,13 @@ import {
 } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { ChevronRight, Loader2, MapPin, X } from 'lucide-react'
+import { pinyin } from 'pinyin-pro'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { useGeoCities, useGeoProvinces, useGeoSpots, useGeoSummary } from '@/hooks/use-archive-geo'
 import { useModalDialog } from '@/hooks/use-modal-dialog'
-import type { GeoSpot, GeoSpotPhoto } from '@/lib/api-client'
+import type { GeoCityRow, GeoSpot, GeoSpotPhoto } from '@/lib/api-client'
 import { ThumbnailImage } from '@/components/thumbnail-image'
 import { cn } from '@/lib/utils'
 
@@ -158,7 +159,44 @@ async function loadProvinceGeoJSON(adcode: string): Promise<GeoJSONObject | null
 }
 
 interface ArchiveGeoMapProps {
-  onOpenPhoto?: (photoId: string) => void
+  onOpenPhoto?: (photoId: string, scope: string[]) => void
+}
+
+// GeoNames uses both "Yancheng Shi" and bare names like "Xuzhou". Only bind
+// one-to-one matches within this province. Keep the original key for /spots.
+function matchCityRows(rows: GeoCityRow[], geo: GeoJSONObject | null) {
+  const names = new Set(geo?.features.map((f) => f.properties.name))
+  const aliases = new Map<string, string | null>()
+  for (const name of names) {
+    if (!name) continue
+    const syllables = pinyin(name, { toneType: 'none', type: 'array' })
+    const keys = [syllables.join('')]
+    if (name.endsWith('市')) keys.push(syllables.slice(0, -1).join(''))
+    for (const key of keys) {
+      aliases.set(key, aliases.has(key) ? null : name)
+    }
+  }
+
+  const counts = new Map<string, number>()
+  const candidates = rows.map((row) => {
+    const { city } = row
+    const alias = city.toLowerCase().replace(/[\s'’-]/gu, '')
+    const mapName = names.has(city) ? city : (aliases.get(alias) ?? null)
+    if (mapName) counts.set(mapName, (counts.get(mapName) ?? 0) + 1)
+    return { ...row, mapName }
+  })
+  // Multiple stored spellings can refer to the same boundary. Species counts
+  // cannot be summed. Prefer an exact name and leave other rows in the list.
+  return candidates.map((row) => {
+    if (!row.mapName || row.mapName === row.city || counts.get(row.mapName) === 1) return row
+    return { ...row, mapName: null }
+  })
+}
+
+/** Matches the backend's place-first grouping within the selected city. */
+function spotKey(spot: GeoSpot): string {
+  const name = spot.place?.normalize('NFKC').replace(/[\s,，、;；:：|/\\]+/gu, '')
+  return name ? `place:${name}` : `gps:${spot.lat.toFixed(4)},${spot.lon.toFixed(4)}`
 }
 
 export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement {
@@ -170,17 +208,28 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
   const [activeCity, setActiveCity] = useState<string | null>(null)
   const [provinceGeoJSON, setProvinceGeoJSON] = useState<GeoJSONObject | null>(null)
   const [provinceLoading, setProvinceLoading] = useState(false)
-  const [provinceLoadError, setProvinceLoadError] = useState(false)
-  const [selectedSpot, setSelectedSpot] = useState<GeoSpot | null>(null)
+  const [failedProvince, setFailedProvince] = useState<string | null>(null)
+  const [selectedSpotKey, setSelectedSpotKey] = useState<string | null>(null)
 
   const summary = useGeoSummary()
   // 把 backfill pending 传给 provinces hook → 完成后自动停掉 10s 轮询
   const provincesQ = useGeoProvinces(summary.data?.pending)
   const citiesQ = useGeoCities(level !== 'country' ? activeProvince : null)
+  const cities = useMemo(
+    () => matchCityRows(citiesQ.data ?? [], provinceGeoJSON),
+    [citiesQ.data, provinceGeoJSON],
+  )
+  const cityTitle = cities.find((row) => row.city === activeCity)?.mapName ?? activeCity
   const spotsQ = useGeoSpots(
     level === 'city' ? activeProvince : null,
     level === 'city' ? activeCity : null,
   )
+  const selectedSpot = selectedSpotKey
+    ? spotsQ.data?.find((spot) => spotKey(spot) === selectedSpotKey)
+    : undefined
+  useEffect(() => {
+    if (selectedSpotKey && spotsQ.data && !selectedSpot) setSelectedSpotKey(null)
+  }, [selectedSpot, selectedSpotKey, spotsQ.data])
 
   // 防 race:用户快速点击省 A → 省 B,A 的 lazy load promise 后到时不能覆盖 B 的状态。
   // 用 generation counter:每次发起 load 自增,resolve 时检查是否仍是最新一次发起;
@@ -190,7 +239,7 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
   const openProvince = useCallback((province: string) => {
     const adcode = PROVINCE_TO_ADCODE.get(province)
     if (!adcode) return
-    setProvinceLoadError(false)
+    setFailedProvince(null)
     setProvinceLoading(true)
     const myGen = ++loadGenRef.current
     void loadProvinceGeoJSON(adcode)
@@ -198,31 +247,31 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
         if (myGen !== loadGenRef.current) return
         setProvinceLoading(false)
         if (!json) {
-          setProvinceLoadError(true)
+          setFailedProvince(province)
           return
         }
         setProvinceGeoJSON(json)
         setActiveProvince(province)
         setActiveCity(null)
-        setSelectedSpot(null)
+        setSelectedSpotKey(null)
         setLevel('province')
       })
       .catch(() => {
         if (myGen === loadGenRef.current) {
           setProvinceLoading(false)
-          setProvinceLoadError(true)
+          setFailedProvince(province)
         }
       })
   }, [])
 
   const openCity = useCallback((city: string) => {
     setActiveCity(city)
-    setSelectedSpot(null)
+    setSelectedSpotKey(null)
     setLevel('city')
   }, [])
 
   const openSpot = useCallback((spot: GeoSpot) => {
-    setSelectedSpot(spot)
+    setSelectedSpotKey(spotKey(spot))
   }, [])
 
   // 初始化 ECharts + 注册中国地图
@@ -322,7 +371,7 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
     echarts.registerMap(mapName, { geoJSON: provinceGeoJSON } as unknown as Parameters<
       typeof echarts.registerMap
     >[1])
-    const data = citiesQ.data ?? []
+    const data = cities.filter((row) => row.mapName)
     const max = Math.max(1, ...data.map((c) => c.species_count))
 
     chart.setOption(
@@ -332,7 +381,7 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
           trigger: 'item',
           ...geoTooltipStyle(),
           formatter: (params: { name: string }) => {
-            const row = data.find((x) => x.city === params.name)
+            const row = data.find((x) => x.mapName === params.name)
             if (!row) {
               return geoTooltip(params.name, [{ label: t('archive.geo.noData'), value: '--' }])
             }
@@ -368,7 +417,7 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
             geoIndex: 0,
             name: 'cities',
             data: data.map((c) => ({
-              name: c.city,
+              name: c.mapName,
               value: c.species_count,
             })),
           },
@@ -379,7 +428,7 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
       } as Parameters<echarts.ECharts['setOption']>[0],
       { notMerge: true },
     )
-  }, [level, provinceGeoJSON, activeProvince, citiesQ.data, t])
+  }, [level, provinceGeoJSON, activeProvince, cities, t])
 
   // ---------------------- 三级:市级 + GPS scatter ----------------------
   useEffect(() => {
@@ -472,7 +521,8 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
       }
       // 点市(二级地图):钻取到三级
       if (level === 'province' && p.name) {
-        openCity(p.name)
+        const row = cities.find((city) => city.mapName === p.name)
+        if (row) openCity(row.city)
         return
       }
       // 点 spot marker(三级):弹卡片
@@ -485,7 +535,7 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
     return () => {
       chart.off('click', handler)
     }
-  }, [level, openCity, openProvince, openSpot])
+  }, [level, cities, openCity, openProvince, openSpot])
 
   // ---------------------- 面包屑导航 ----------------------
   const breadcrumbs = useMemo(() => {
@@ -495,26 +545,29 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
     if (level !== 'country' && activeProvince) {
       parts.push({ label: activeProvince, level: 'province' })
     }
-    if (level === 'city' && activeCity) {
-      parts.push({ label: activeCity, level: 'city' })
+    if (level === 'city' && cityTitle) {
+      parts.push({ label: cityTitle, level: 'city' })
     }
     return parts
-  }, [level, activeProvince, activeCity, t])
+  }, [level, activeProvince, cityTitle, t])
 
   const handleCrumbClick = useCallback((target: Level) => {
+    loadGenRef.current += 1
+    setProvinceLoading(false)
+    setFailedProvince(null)
     if (target === 'country') {
       setLevel('country')
       setActiveProvince(null)
       setActiveCity(null)
-      setSelectedSpot(null)
+      setSelectedSpotKey(null)
     } else if (target === 'province') {
       setLevel('province')
       setActiveCity(null)
-      setSelectedSpot(null)
+      setSelectedSpotKey(null)
     }
   }, [])
 
-  const dismissSpot = useCallback(() => setSelectedSpot(null), [])
+  const dismissSpot = useCallback(() => setSelectedSpotKey(null), [])
 
   // 关键 indicator(顶部"X 个省份有照片"展示用)
   const provincesCount = (provincesQ.data ?? []).length
@@ -523,12 +576,14 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
   const pendingCount = summary.data?.pending ?? 0
   const unresolvedCount = summary.data?.unresolved_count ?? 0
   const noGpsCount = summary.data?.photos_without_gps ?? 0
-  const currentTitle = activeCity ?? activeProvince ?? t('archive.geo.country')
+  const currentTitle = cityTitle ?? activeProvince ?? t('archive.geo.country')
+  // Unknown areas and alternate spellings aren't necessarily distinct cities.
+  const showProvincePhotos = level === 'province' && cities.some((row) => !row.mapName)
   const childCount =
     level === 'country'
       ? provincesCount
       : level === 'province'
-        ? (citiesQ.data ?? []).length
+        ? cities.length
         : (spotsQ.data ?? []).length
   const childCountLabel =
     level === 'country'
@@ -552,12 +607,12 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
         }))
     }
     if (level === 'province') {
-      return (citiesQ.data ?? [])
+      // Unmatched names and missing admin2 have no polygon to click.
+      return cities
         .toSorted((a, b) => b.photo_count - a.photo_count || b.species_count - a.species_count)
-        .slice(0, 8)
         .map((city) => ({
           id: city.city,
-          name: city.city,
+          name: city.mapName ?? city.city,
           photoCount: city.photo_count,
           speciesCount: city.species_count,
           active: activeCity === city.city,
@@ -568,29 +623,26 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
       .toSorted((a, b) => b.photo_count - a.photo_count || b.species_count - a.species_count)
       .slice(0, 8)
       .map((spot) => {
-        const id = `${spot.lat.toFixed(4)}-${spot.lon.toFixed(4)}`
+        const id = spotKey(spot)
         return {
           id,
           name: spot.place ?? t('archive.geo.unknownPlace'),
           photoCount: spot.photo_count,
           speciesCount: spot.species_count,
-          active:
-            selectedSpot !== null &&
-            selectedSpot.lat.toFixed(4) === spot.lat.toFixed(4) &&
-            selectedSpot.lon.toFixed(4) === spot.lon.toFixed(4),
+          active: selectedSpotKey === id,
           onClick: () => openSpot(spot),
         }
       })
   }, [
     activeCity,
     activeProvince,
-    citiesQ.data,
+    cities,
     level,
     openCity,
     openProvince,
     openSpot,
     provincesQ.data,
-    selectedSpot,
+    selectedSpotKey,
     spotsQ.data,
     t,
   ])
@@ -672,7 +724,13 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
         <div className="archive-geo__canvas-hud">
           <span>{levelLabel}</span>
           <strong>{currentTitle}</strong>
-          <small>{childCountLabel}</small>
+          <small>
+            {showProvincePhotos
+              ? t('archive.geo.tooltipPhotos', {
+                  count: cities.reduce((total, row) => total + row.photo_count, 0),
+                })
+              : childCountLabel}
+          </small>
         </div>
         <div className="archive-geo__legend" aria-label={t('archive.geo.density')}>
           <span>{t('archive.geo.density')}</span>
@@ -717,14 +775,14 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
       </div>
 
       <p className="archive-geo__note">
-        {geoLoadFailed || provinceLoadError ? (
+        {geoLoadFailed || failedProvince ? (
           <span role="alert">
             {t('archive.geo.loadFailed')}{' '}
             <button
               className="button-ghost button-compact"
               onClick={() => {
-                setProvinceLoadError(false)
-                retryGeoQueries()
+                if (failedProvince) openProvince(failedProvince)
+                if (geoLoadFailed) retryGeoQueries()
               }}
               type="button"
             >
@@ -759,7 +817,7 @@ export function ArchiveGeoMap({ onOpenPhoto }: ArchiveGeoMapProps): ReactElement
 interface SpotDetailProps {
   spot: GeoSpot
   onClose: () => void
-  onOpenPhoto?: (photoId: string) => void
+  onOpenPhoto?: ArchiveGeoMapProps['onOpenPhoto']
   t: ReturnType<typeof useTranslation>['t']
 }
 
@@ -782,8 +840,8 @@ function SpotDetail({ spot, onClose, onOpenPhoto, t }: SpotDetailProps): ReactEl
   }, [activeSpeciesKey, spot.photos])
 
   useEffect(() => {
-    setActiveSpeciesKey(ALL_SPECIES_FILTER)
-  }, [spot.lat, spot.lon, spot.place])
+    if (!activeSpecies) setActiveSpeciesKey(ALL_SPECIES_FILTER)
+  }, [activeSpecies])
 
   const filterTotal = activeSpecies?.photoCount ?? spot.photo_count
 
@@ -873,7 +931,12 @@ function SpotDetail({ spot, onClose, onOpenPhoto, t }: SpotDetailProps): ReactEl
               <button
                 key={photo.photo_id}
                 className="archive-geo__spot-thumb"
-                onClick={() => onOpenPhoto?.(photo.photo_id)}
+                onClick={() =>
+                  onOpenPhoto?.(
+                    photo.photo_id,
+                    filteredPhotos.map((p) => p.photo_id),
+                  )
+                }
                 type="button"
               >
                 <ThumbnailImage

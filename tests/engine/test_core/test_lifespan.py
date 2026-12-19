@@ -170,3 +170,38 @@ async def test_lifespan_shuts_down_cleanly_without_executor_after_shutdown_error
     async with lifespan_mod.lifespan(app):
         assert app.state.db is not None
         assert app.state.pipeline is not None
+
+
+@pytest.mark.parametrize("phase", ["initialize", "serve"])
+async def test_lifespan_releases_resources_on_failure(tmp_path, monkeypatch, phase) -> None:
+    from engine.core import lifespan as lifecycle
+    from engine.core.config import settings
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings, "logging_enabled", False)
+    closed = []
+
+    async def initialize(self):
+        if phase == "initialize":
+            raise RuntimeError("initialize")
+        self._pipeline_version = "test"
+
+    monkeypatch.setattr(PipelineManager, "initialize", initialize)
+    monkeypatch.setattr(PipelineManager, "close", lambda self: closed.append(self))
+    app = FastAPI()
+    before = asyncio.all_tasks()
+    try:
+        with pytest.raises(RuntimeError, match=phase):
+            async with lifecycle.lifespan(app):
+                raise RuntimeError("serve")
+        assert len(closed) == 1
+        with pytest.raises(RuntimeError, match="not connected"):
+            _ = app.state.db.conn
+        with pytest.raises(RuntimeError, match="shutdown"):
+            app.state.thread_pool.submit(lambda: None)
+        assert not (asyncio.all_tasks() - before)
+    finally:
+        for task in asyncio.all_tasks() - before:
+            task.cancel()
+        await app.state.db.close()
+        app.state.thread_pool.shutdown()

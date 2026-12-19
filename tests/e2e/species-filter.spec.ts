@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs'
 import { expect, test, type Page, type Route } from '@playwright/test'
 import type {
+  BestDetection,
   BirdDetectionDetail,
   LibrarySummary,
   PhotoRow,
@@ -60,7 +61,7 @@ function bird(
       ? [
           {
             canonical_sci: sci,
-            canonical_zh: name,
+            canonical_zh: name ?? undefined,
             canonical_en: sci === 'Alcedo atthis' ? 'common kingfisher' : 'little egret',
             confidence: 0.8,
             recognition_state: source === 'model_unconfirmed' ? 'uncertain' : 'recognized',
@@ -196,11 +197,11 @@ function queryFixture(
     row.analysis_status === 'done' && row.bird_count
       ? (row.detections ?? (row.best_detection ? [row.best_detection] : []))
       : []
-  const key = (d: BirdDetectionDetail) =>
+  const key = (d: BestDetection) =>
     d.species_latin && d.species_source !== 'none' ? `sci:${d.species_latin}` : UNKNOWN
-  const review = (d: BirdDetectionDetail) =>
+  const review = (d: BestDetection) =>
     ['model_unconfirmed', 'conflict'].includes(d.species_source ?? '')
-  const eligible = (d: BirdDetectionDetail) =>
+  const eligible = (d: BestDetection) =>
     (query.include_review || !review(d)) && (!query.only_flying || d.pose?.posture === 'flying')
   const base = rows.filter((row) => {
     const texts = [
@@ -621,6 +622,47 @@ test.describe('Selection species filter', () => {
     await expect(mainTrigger(page)).toContainText('普通翠鸟')
   })
 
+  test('discards an unfinished alias when selecting another folder', async ({ page }) => {
+    await installBackend(page)
+    await start(page)
+    await page.getByRole('button', { name: '编辑文件夹别名' }).click()
+    const editor = page.locator('.folder-alias-input')
+    await editor.fill('Unfinished alias')
+    await page
+      .locator('.folder-rail')
+      .getByRole('button', { name: /另一文件夹/ })
+      .click()
+    await expect(editor).toHaveCount(0)
+    await expect(page.locator('.folder-topline h1')).toHaveText('另一文件夹')
+    await page.getByRole('button', { name: '编辑文件夹别名' }).click()
+    await expect(editor).toHaveValue('另一文件夹')
+  })
+
+  test('opening the species panel respects focus already moved to a checkbox', async ({ page }) => {
+    await installBackend(page)
+    await start(page)
+    const popover = page.locator('.selection-controls .species-filter__panel')
+    // Simulate focus moving during the native toggle, before deferred autofocus.
+    await popover.evaluate((element, key) => {
+      element.addEventListener(
+        'toggle',
+        () => element.querySelector<HTMLInputElement>(`input[value="${key}"]`)?.focus(),
+        { once: true, capture: true },
+      )
+    }, KING)
+    await openFilter(page)
+    await expect(mainTrigger(page)).toHaveAttribute('aria-expanded', 'true')
+    await popover.evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+        }),
+    )
+    await expect(speciesOption(page, KING)).toBeFocused()
+    await page.keyboard.press('Space')
+    await expect(speciesOption(page, KING)).toBeChecked()
+  })
+
   test('native popover closes with Escape and restores focus without triggering photo review', async ({
     page,
   }) => {
@@ -698,6 +740,29 @@ test.describe('Selection species filter', () => {
       root_path: '/tmp/species-main',
       recursive: true,
     })
+  })
+
+  test('clearing a manual rating restores the system grade in the inspector and review', async ({
+    page,
+  }) => {
+    const state = await installBackend(page)
+    await start(page)
+    const tile = page.locator('.photo-tile[data-photo-id="p1"] .photo-preview')
+    const inspector = page.locator('.inspector')
+    const clear = { name: '清除人工评级', exact: true }
+    await tile.click()
+    await inspector.getByRole('button', { name: '可用', exact: true }).click()
+    await inspector.getByRole('button', clear).click()
+    await expect(inspector.locator('.inspector-hero__meta')).toContainText('系统')
+    expect(state.rows[0].decision).toBeNull()
+    await tile.dblclick()
+    const review = page.locator('.review-panel')
+    await expect(review).toBeVisible()
+    await page.keyboard.press('3')
+    await review.getByRole('button', clear).click()
+    await expect(review.getByRole('button', clear)).toHaveCount(0)
+    await expect(review.locator('.score-header .grade-pill')).toHaveText('精选')
+    expect(state.rows[0].decision).toBeNull()
   })
 
   test('save 500 leaves no optimistic decision after identical refetch', async ({ page }) => {
@@ -822,12 +887,43 @@ test.describe('Selection species filter', () => {
     const review = page.locator('dialog:has(> .review-panel)')
     await review.locator('.species-editor__current').click()
     await review.getByPlaceholder('搜索中文名、英文名或拉丁名').fill('白鹭')
+    const saved = page.waitForRequest('**/decisions/photo/p1/species/0')
     await review.locator('.species-editor__option').filter({ hasText: 'Egretta garzetta' }).click()
+    expect((await saved).postDataJSON()).toMatchObject({
+      input_revision: 0,
+      canonical_sci: 'Egretta garzetta',
+    })
     await expect(review.locator('.review-heading h2')).toHaveText('SPECIES_01.JPG')
     await expect(review).toContainText('当前照片已不再符合筛选条件')
     await page.keyboard.press('Escape')
     await expectCount(page, 4)
     await expect(page.locator('.photo-tile[data-photo-id="p1"]')).toHaveCount(0)
+  })
+
+  test('clearing a species sends the reviewed input revision and box, including revision zero', async ({
+    page,
+  }) => {
+    const state = await installBackend(page)
+    const bird = state.rows[1].detections![1]
+    bird.manual_species = true
+    bird.species_source = 'manual'
+    await start(page)
+    await page.locator('.photo-tile[data-photo-id="p2"] .photo-preview').dblclick()
+    const review = page.locator('.review-panel')
+    await review.getByRole('button', { name: '鸟 2' }).click()
+    await review.locator('.species-editor__current').click()
+    const cleared = page.waitForRequest('**/decisions/photo/p2/species/1')
+    await review.getByRole('button', { name: '清除人工鸟种' }).click()
+    const { x1, y1, x2, y2 } = bird.bbox
+    expect((await cleared).postDataJSON()).toEqual({
+      canonical_sci: null,
+      bbox: { x1, y1, x2, y2 },
+      input_revision: 0,
+      reviewed_boxes: [
+        { x1: 100, y1: 100, x2: 300, y2: 400 },
+        { x1, y1, x2, y2 },
+      ],
+    })
   })
 
   test('format lookup errors disable copying and offer a working local retry', async ({ page }) => {
@@ -929,6 +1025,12 @@ test.describe('Selection species filter', () => {
     await expect(minimum).toHaveAttribute('aria-invalid', 'false')
     await expect(drawer.getByRole('alert')).toHaveCount(0)
     await expect(begin).toBeEnabled()
+    await maximum.fill('10')
+    await expect(begin).toBeDisabled()
+    await drawer.getByRole('radio', { name: /当前筛选/ }).check()
+    await begin.click()
+    await expect.poll(() => state.exports.length).toBe(1)
+    expect(state.exports[0]).toMatchObject({ scope: 'selection', min_score: null, max_score: null })
   })
   test('Escape closes only the native species profile above the review dialog', async ({
     page,

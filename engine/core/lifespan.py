@@ -8,7 +8,7 @@ import sys
 import time
 from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -457,6 +457,22 @@ async def _resource_heartbeat_loop(app: FastAPI, db: Database) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    # Register resources as they are acquired. Initialization errors and
+    # exceptional ASGI exits must unwind the same way as a normal shutdown.
+    async with AsyncExitStack() as resources:
+        await _start_engine(app, resources)
+        yield
+
+
+async def _close_pipeline(pipeline: PipelineManager) -> None:
+    close = getattr(pipeline, "close", None)
+    if callable(close):
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+
+
+async def _start_engine(app: FastAPI, resources: AsyncExitStack) -> None:
     report_startup("database")
     startup_t0 = time.perf_counter()
     # Startup — 提前确保 data_dir 存在，再 setup_logging 让文件日志落到 data_dir/logs/
@@ -497,6 +513,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         max_workers=worker_threads,
         thread_name_prefix="plumelens-worker",
     )
+    # The pool must outlive the database and asynchronous log writes.
+    resources.callback(thread_pool.shutdown, wait=True, cancel_futures=True)
+    resources.push_async_callback(logger.ainfo, "PlumeLens Engine shutting down")
     asyncio.get_running_loop().set_default_executor(thread_pool)
     app.state.thread_pool = thread_pool
     await logger.ainfo("Configured default thread pool", max_workers=worker_threads)
@@ -505,12 +524,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     t_db = time.perf_counter()
     db = Database(settings.data_dir / "plumelens.db")
     await db.connect()
+    resources.push_async_callback(db.close)
     db_connect_ms = (time.perf_counter() - t_db) * 1000
     app.state.db = db
 
     # Load ONNX pipeline
     t_pipe = time.perf_counter()
     pipeline = PipelineManager(settings)
+    resources.push_async_callback(_close_pipeline, pipeline)
     await pipeline.initialize()
     pipeline_init_ms = (time.perf_counter() - t_pipe) * 1000
     app.state.pipeline = pipeline
@@ -533,26 +554,20 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if recovered > 0:
         await logger.ainfo("Reset stale processing tasks", count=recovered)
 
-    # 自动拉起 worker 消费 pending tasks（用户上次没跑完的）
+    background: dict[str, asyncio.Task[None]] = {}
+    resources.push_async_callback(_stop_background, db, background)
     await _resume_pending_workers(app, db)
-
-    # Background：扫所有 library 补磁盘上丢失的缩略图（重装应用 / 缓存清理后保证 UI 能看到照片）
-    refresh_task = asyncio.create_task(_refresh_all_thumbnails(db))
-
-    # Background：周期性把卡死 (PROCESSING > 5min) 的 task 标记 failed,让队列继续推进
-    sweep_task = asyncio.create_task(_sweep_stuck_tasks(app, db))
-
-    # Background：reverse geocoding 全库 backfill(GPS → 省市区地名),
-    # 羽迹三级地图聚合用。一次性后台扫,完成后该 library 所有有 GPS 的照片都填充好。
-    geocode_task = asyncio.create_task(_backfill_locations(db))
-    heartbeat_task = asyncio.create_task(_resource_heartbeat_loop(app, db))
-    parent_task = (
-        asyncio.create_task(_watch_parent(settings.parent_pid)) if settings.parent_pid else None
-    )
+    background["refresh_all_thumbnails"] = asyncio.create_task(_refresh_all_thumbnails(db))
+    background["sweep_stuck_tasks"] = asyncio.create_task(_sweep_stuck_tasks(app, db))
+    background["backfill_locations"] = asyncio.create_task(_backfill_locations(db))
+    background["resource_heartbeat"] = asyncio.create_task(_resource_heartbeat_loop(app, db))
+    if settings.parent_pid:
+        background["parent_liveness"] = asyncio.create_task(_watch_parent(settings.parent_pid))
 
     report_startup("http_bind")
-    yield
 
+
+async def _stop_background(db: Database, background: dict[str, asyncio.Task[None]]) -> None:
     async def _await_cancelled_task(task: asyncio.Task[Any], name: str) -> None:
         try:
             await task
@@ -567,19 +582,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if exports_cancelled > 0:
         await logger.ainfo("Cancelled running export jobs during shutdown", count=exports_cancelled)
 
-    # Shutdown
-    refresh_task.cancel()
-    sweep_task.cancel()
-    geocode_task.cancel()
-    heartbeat_task.cancel()
-    if parent_task is not None:
-        parent_task.cancel()
-        await _await_cancelled_task(parent_task, "parent_liveness")
-
-    await _await_cancelled_task(refresh_task, "refresh_all_thumbnails")
-    await _await_cancelled_task(sweep_task, "sweep_stuck_tasks")
-    await _await_cancelled_task(geocode_task, "backfill_locations")
-    await _await_cancelled_task(heartbeat_task, "resource_heartbeat")
+    for task in background.values():
+        task.cancel()
+    for name, task in background.items():
+        await _await_cancelled_task(task, name)
 
     from engine.services.analysis_worker import cancel_all_workers
 
@@ -593,16 +599,3 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     reset_count = await reset_transient_tasks(db, reason="shutdown")
     if reset_count > 0:
         await logger.ainfo("Reset transient queue tasks during shutdown", count=reset_count)
-
-    close_pipeline = getattr(app.state.pipeline, "close", None)
-    if callable(close_pipeline):
-        close_result = close_pipeline()
-        if inspect.isawaitable(close_result):
-            await close_result
-    await app.state.db.close()
-    await logger.ainfo("PlumeLens Engine shutting down")
-
-    # Shut down the custom default executor LAST — after db.close() and final
-    # async structlog calls — because aiosqlite/structlog dispatch to the loop's
-    # default executor during cleanup.
-    thread_pool.shutdown(wait=True, cancel_futures=True)

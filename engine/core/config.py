@@ -8,7 +8,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="PLUMELENS_")
+    # NaN can pass every grade comparison and silently turn a low score into SELECT.
+    model_config = SettingsConfigDict(env_prefix="PLUMELENS_", allow_inf_nan=False)
 
     # Server
     host: str = "127.0.0.1"
@@ -60,14 +61,14 @@ class Settings(BaseSettings):
     yolo_iou_dedup_threshold: float = 0.5
 
     # Pipeline — crop strategy
-    crop_expand_ratio: float = 1.0  # YOLO det bbox expand for IQA/pose input
+    crop_expand_ratio: float = Field(default=1.0, gt=0)
     crop_padding_ratio: float = 0.10  # extra padding around bbox for downstream models
 
     # CLIPIQA 专用语义裁切：bbox 同比例放大，让 CLIPIQA 看到"鸟 + 周边构图
     # （背景虚化）"。HyperIQA 不用这张大裁切，而是使用 bbox + padding 的紧主体
     # 技术裁切，避免背景/留白稀释主体锐度判断。
-    iqa_expand_ratio: float = 2.5
-    iqa_max_aspect_ratio: float = 2.0  # 长边/短边上限，超过则补短边降比例
+    iqa_expand_ratio: float = Field(default=2.5, gt=0)
+    iqa_max_aspect_ratio: float = Field(default=2.0, ge=1)  # 长边/短边上限
 
     # Pipeline — IQA fusion weights
     clipiqa_weight: float = 0.40

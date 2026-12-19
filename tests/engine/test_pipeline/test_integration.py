@@ -15,7 +15,7 @@ from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MODELS_DIR = REPO_ROOT / "engine" / "models"
-BUNDLED_BIRD_ARTWORK = REPO_ROOT / "resources" / "species-artwork" / "Alcedo_atthis.webp"
+BUNDLED_BIRD_ARTWORK = REPO_ROOT / "resources" / "species-artwork" / "alcedo_atthis.webp"
 
 CORE_MODELS = [
     "yolo26l-bird-det.onnx",

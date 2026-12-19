@@ -15,7 +15,6 @@ API:
 
 from __future__ import annotations
 
-import json
 import re
 import unicodedata
 from collections import Counter
@@ -26,14 +25,14 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from engine.api.routes.library import _apply_group_species_consensus, _match_overrides_to_detections
-from engine.api.schemas.library import BestDetection, BirdDetectionDetail, PhotoRow
+from engine.api.schemas.library import PhotoRow
 from engine.core.database import Database
 from engine.services import archive_cache
-from engine.services.decisions import SpeciesOverride, SpeciesOverrideRecord
+from engine.services.decisions import SpeciesOverrideRecord, list_species_overrides
 from engine.services.geo_constants import UNRESOLVED_COUNTRY
-from engine.services.gps import parse_gps_from_exif
-from engine.services.library_projection import persisted_best_detection_index
+from engine.services.gps import GPS_CANDIDATE_SQL, parse_gps_from_exif
+from engine.services.library_projection import project_library_photos
+from engine.services.location_backfill import OFFLINE_SARS
 
 router = APIRouter(prefix="/archive", tags=["archive"])
 
@@ -156,307 +155,27 @@ _DIRECT_CONTROLLED_PROVINCES: frozenset[str] = frozenset(
     {"北京市", "上海市", "天津市", "重庆市", "香港特别行政区", "澳门特别行政区"}
 )
 
+_UNKNOWN_AREA = "未知区域"
 
-def _parse_json(raw: object) -> dict[str, Any]:
-    if not raw:
-        return {}
-    try:
-        data = json.loads(str(raw))
-    except Exception:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _resolve_shot_at(row: Any) -> str:
-    exif = _parse_json(row["exif_json"])
-    dto = exif.get("DateTimeOriginal")
-    if isinstance(dto, str) and dto:
-        return dto.replace(":", "-", 2).replace(" ", "T")
-    if row["file_mtime"] is not None:
-        return str(row["file_mtime"])
-    return str(row["created_at"])
-
-
-def _display_species(
-    detection: dict[str, Any],
-    override: SpeciesOverride | None,
-) -> tuple[str | None, str | None, str | None, bool]:
-    if override is not None:
-        sci = str(override["canonical_sci"])
-        name = override.get("canonical_zh") or override.get("canonical_en") or sci
-        return str(name), sci, override.get("canonical_en"), True
-
-    if detection.get("species"):
-        direct_latin = detection.get("species_latin")
-        candidates = detection.get("species_candidates") or []
-        latin = direct_latin
-        english = None
-        if candidates:
-            first = candidates[0] or {}
-            if first.get("recognition_state") == "unrecognized":
-                return None, None, None, False
-            latin = latin or first.get("canonical_sci")
-            english = first.get("canonical_en")
-        return (
-            str(detection["species"]),
-            str(latin) if latin else None,
-            str(english) if english else None,
-            False,
-        )
-
-    candidates = detection.get("species_candidates") or []
-    if candidates:
-        first = candidates[0] or {}
-        if first.get("recognition_state") == "unrecognized":
-            return None, None, None, False
-        sci = first.get("canonical_sci")
-        name = first.get("canonical_zh") or first.get("canonical_en") or sci
-        english = first.get("canonical_en")
-        return (
-            str(name) if name else None,
-            str(sci) if sci else None,
-            str(english) if english else None,
-            False,
-        )
-    return None, None, None, False
-
-
-def _candidate_recognition_state(detection: dict[str, Any]) -> str | None:
-    candidates = detection.get("species_candidates") or []
-    if not candidates:
-        return None
-    first = candidates[0] or {}
-    state = first.get("recognition_state")
-    return str(state) if state else None
-
-
-def _build_detection_detail(
-    index: int,
-    detection: dict[str, Any],
-    override: SpeciesOverride | None,
-    is_best: bool,
-) -> BirdDetectionDetail:
-    bbox_d = detection.get("bbox") or {}
-    bbox = {
-        "x1": float(bbox_d.get("x1", 0)),
-        "y1": float(bbox_d.get("y1", 0)),
-        "x2": float(bbox_d.get("x2", 0)),
-        "y2": float(bbox_d.get("y2", 0)),
-        "confidence": float(bbox_d.get("confidence", 0)),
-    }
-    pose: dict[str, Any] | None = None
-    pose_d = detection.get("pose")
-    if isinstance(pose_d, dict):
-
-        def _kp(name: str) -> dict[str, float] | None:
-            kp = pose_d.get(name)
-            if not isinstance(kp, dict):
-                return None
-            return {
-                "x": float(kp.get("x", 0)),
-                "y": float(kp.get("y", 0)),
-                "confidence": float(kp.get("confidence", 0)),
-            }
-
-        # 与 routes/library.py::_build_detection_detail 完全对齐 — 11 关键点 +
-        # 5 visibility + 3 posture 都透传到 PoseDetail。原历史 bug 只送 5 头部点
-        # + head/eye_visible,前端 PoseDetail schema 用默认值兜底,导致躯干 chips /
-        # 飞版徽标 / 躯干叠加层全部失效。
-        head_keys = ("bill", "crown", "nape", "left_eye", "right_eye")
-        torso_keys = ("belly", "breast", "back", "tail", "left_wing", "right_wing")
-        head_kpts = {n: _kp(n) for n in head_keys}
-        if all(head_kpts.values()):
-            placeholder_kp = {"x": 0.0, "y": 0.0, "confidence": 0.0}
-            torso_kpts = {n: (_kp(n) or placeholder_kp) for n in torso_keys}
-            pose = {
-                **head_kpts,
-                **torso_kpts,
-                "head_visible": bool(pose_d.get("head_visible", False)),
-                "eye_visible": bool(pose_d.get("eye_visible", False)),
-                "body_visible": bool(pose_d.get("body_visible", False)),
-                "tail_visible": bool(pose_d.get("tail_visible", False)),
-                "wings_visible": bool(pose_d.get("wings_visible", False)),
-                "view_angle": str(pose_d.get("view_angle", "unknown")),
-                "facing": str(pose_d.get("facing", "unknown")),
-                "posture": str(pose_d.get("posture", "unknown")),
-                "posture_confidence": float(pose_d.get("posture_confidence", 0.0)),
-                "posture_method": str(pose_d.get("posture_method", "heuristic")),
-            }
-
-    species, latin, english, manual = _display_species(detection, override)
-    candidate_state = _candidate_recognition_state(detection)
-    if manual:
-        species_source = "manual"
-    elif not species or candidate_state == "unrecognized":
-        species_source = "none"
-    elif candidate_state == "uncertain":
-        species_source = "model_unconfirmed"
-    else:
-        species_source = (
-            "model" if pose is not None and pose["head_visible"] else "model_unconfirmed"
-        )
-    if species_source == "none":
-        species = None
-        latin = None
-
-    return BirdDetectionDetail.model_validate(
-        {
-            "index": index,
-            "bbox": bbox,
-            "pose": pose,
-            "quality": detection.get("quality"),
-            "species": species,
-            "species_latin": latin,
-            "species_english": english,
-            "manual_species": manual,
-            "species_source": species_source,
-            "species_candidates": detection.get("species_candidates", []),
-            "is_best": is_best,
-        }
-    )
-
-
-async def _list_overrides_for_photos(
-    db: Database,
-    photo_ids: list[str],
-    *,
-    connection: Any | None = None,
-) -> dict[str, list[SpeciesOverrideRecord]]:
-    out: dict[str, list[SpeciesOverrideRecord]] = {}
-    if not photo_ids:
-        return out
-    conn = connection if connection is not None else db.conn
-    chunk_size = 500
-    for start in range(0, len(photo_ids), chunk_size):
-        chunk = photo_ids[start : start + chunk_size]
-        placeholders = ",".join("?" for _ in chunk)
-        async with conn.execute(
-            "SELECT pso.photo_id, pso.bird_index, pso.canonical_sci, pso.canonical_zh, "
-            "pso.canonical_en, pso.bbox_x1, pso.bbox_y1, pso.bbox_x2, pso.bbox_y2 "
-            "FROM photo_species_overrides pso JOIN photos p ON p.id = pso.photo_id "
-            f"WHERE pso.photo_id IN ({placeholders}) "
-            "AND pso.input_revision = p.input_revision",
-            chunk,
-        ) as cur:
-            async for row in cur:
-                x1 = row["bbox_x1"]
-                y1 = row["bbox_y1"]
-                x2 = row["bbox_x2"]
-                y2 = row["bbox_y2"]
-                bbox = (
-                    (float(x1), float(y1), float(x2), float(y2))
-                    if x1 is not None and y1 is not None and x2 is not None and y2 is not None
-                    else None
-                )
-                out.setdefault(str(row["photo_id"]), []).append(
-                    {
-                        "bird_index": int(row["bird_index"]),
-                        "canonical_sci": str(row["canonical_sci"]),
-                        "canonical_zh": (
-                            str(row["canonical_zh"]) if row["canonical_zh"] is not None else None
-                        ),
-                        "canonical_en": (
-                            str(row["canonical_en"]) if row["canonical_en"] is not None else None
-                        ),
-                        "bbox": bbox,
-                    }
-                )
-    return out
-
-
-def _photo_from_row(row: Any, overrides: list[SpeciesOverrideRecord]) -> PhotoRow:
-    result = _parse_json(row["result_json"])
-    detections_raw = result.get("detections") or []
-    if not isinstance(detections_raw, list):
-        detections_raw = []
-    detections = [d for d in detections_raw if isinstance(d, dict)]
-
-    details: list[BirdDetectionDetail] | None = None
-    best: BestDetection | None = None
-    model_species: str | None = None
-    model_species_latin: str | None = None
-    effective_species = str(row["species"]) if row["species"] is not None else None
-    effective_species_latin: str | None = None
-    manual_species = False
-    species_source = "none"
-
-    if detections:
-        best_index = persisted_best_detection_index(detections, result.get("best"))
-        matched = _match_overrides_to_detections(detections, overrides)
-        details = [
-            _build_detection_detail(i, d, matched.get(i), i == best_index)
-            for i, d in enumerate(detections)
-        ]
-        if details:
-            best_detail = details[min(best_index, len(details) - 1)]
-            best = BestDetection(
-                index=best_detail.index,
-                bbox=best_detail.bbox,
-                pose=best_detail.pose,
-                quality=best_detail.quality,
-                sharpness_source=best_detail.sharpness_source,
-                species=best_detail.species,
-                species_latin=best_detail.species_latin,
-                species_english=best_detail.species_english,
-                manual_species=best_detail.manual_species,
-                species_source=best_detail.species_source,
-                species_candidates=best_detail.species_candidates,
-            )
-            effective_species = (
-                None if best.species_source == "none" else (best.species or effective_species)
-            )
-            effective_species_latin = best.species_latin
-            manual_species = bool(best.manual_species)
-            species_source = best.species_source
-        model_name, model_latin, _model_en, _manual = _display_species(detections[best_index], None)
-        model_species = model_name
-        model_species_latin = model_latin
-
-    return PhotoRow(
-        id=str(row["id"]),
-        file_path=str(row["file_path"]),
-        file_name=str(row["file_name"]),
-        format=(str(row["format"]) if row["format"] is not None else None),
-        width=(int(row["width"]) if row["width"] is not None else None),
-        height=(int(row["height"]) if row["height"] is not None else None),
-        thumb_grid=(str(row["thumb_grid"]) if row["thumb_grid"] is not None else None),
-        thumb_preview=(str(row["thumb_preview"]) if row["thumb_preview"] is not None else None),
-        companion_path=(str(row["companion_path"]) if row["companion_path"] is not None else None),
-        companion_format=(
-            str(row["companion_format"]) if row["companion_format"] is not None else None
-        ),
-        companion_size=(int(row["companion_size"]) if row["companion_size"] is not None else None),
-        created_at=str(row["created_at"]),
-        shot_at=_resolve_shot_at(row),
-        scene_id=(int(row["scene_id"]) if row["scene_id"] is not None else None),
-        pipeline_version=(
-            str(row["pipeline_version"]) if row["pipeline_version"] is not None else None
-        ),
-        grade=(str(row["grade"]) if row["grade"] is not None else None),
-        quality_score=(float(row["quality_score"]) if row["quality_score"] is not None else None),
-        bird_count=(int(row["bird_count"]) if row["bird_count"] is not None else None),
-        species=effective_species,
-        species_latin=effective_species_latin,
-        manual_species=manual_species,
-        species_source=species_source,  # type: ignore[arg-type]
-        model_species=model_species,
-        model_species_latin=model_species_latin,
-        decision=(str(row["decision"]) if row["decision"] is not None else None),
-        exif=_parse_json(row["exif_json"]),
-        best_detection=best,
-        detections=details,
-    )
-
+# Older offline lookups wrote (country, admin1, NULL, NULL, NULL). There is
+# no provider column, so only translate that exact shape for the map. Never
+# rewrite stored locations or infer a district from the nearest town.
+_LEGACY_SAR_AREAS: dict[tuple[str, str | None], tuple[str, str | None]] = {
+    (country, admin1): (province, district)
+    for country, (province, districts) in OFFLINE_SARS.items()
+    for admin1, district in [*districts.items(), (None, None)]
+}
 
 _ARCHIVE_PHOTO_SELECT = (
     "SELECT p.id, p.library_id, p.file_path, p.file_name, p.format, p.width, p.height, "
     "p.thumb_grid, p.thumb_preview, p.created_at, p.file_mtime, p.exif_json, "
     "p.scene_id, p.companion_path, p.companion_format, p.companion_size, "
-    "p.province, p.city, p.district, p.place, "
+    "p.input_revision, p.file_hash, p.country, p.province, p.city, p.district, p.place, "
+    "NULL AS task_status, NULL AS task_error, "
     "ar.pipeline_version, ar.grade, ar.quality_score, ar.bird_count, ar.species, "
     "ar.result_json, pd.decision "
     "FROM photos p "
-    "JOIN analysis_results ar ON ar.photo_id = p.id AND ar.is_active = 1 "
+    "LEFT JOIN analysis_results ar ON ar.photo_id = p.id AND ar.is_active = 1 "
     "AND ar.input_revision = p.input_revision "
     "LEFT JOIN photo_decisions pd ON pd.photo_id = p.id "
 )
@@ -468,30 +187,34 @@ def _project_geo_rows_sync(
     target_ids: set[str],
     overrides: dict[str, list[SpeciesOverrideRecord]],
 ) -> list[_GeoPhoto]:
+    # Scene IDs are local to a library. Reuse the selection projection within
+    # each library so overrides, malformed legacy data and consensus agree.
     projected_by_id: dict[str, _GeoPhoto] = {}
-    by_library: dict[str, list[PhotoRow]] = {}
+    by_library: dict[str, list[Any]] = {}
     for row in all_context_rows:
-        pid = str(row["id"])
-        photo = _photo_from_row(row, overrides.get(pid, []))
-        lib_id = str(row["library_id"])
-        by_library.setdefault(lib_id, []).append(photo)
-        if pid in target_ids:
-            projected_by_id[pid] = _GeoPhoto(
+        by_library.setdefault(str(row["library_id"]), []).append(row)
+    for lib_id, context in by_library.items():
+        targets = [row for row in context if str(row["id"]) in target_ids]
+        projected = project_library_photos(targets, context, overrides)
+        for row, photo in zip(targets, projected, strict=True):
+            assert isinstance(photo, PhotoRow)
+            province, district = photo.province, photo.district
+            if photo.country and photo.city is None and district is None and photo.place is None:
+                province, district = _LEGACY_SAR_AREAS.get(
+                    (photo.country, province), (province, district)
+                )
+            projected_by_id[photo.id] = _GeoPhoto(
                 library_id=lib_id,
                 photo=photo,
-                exif_json=(str(row["exif_json"]) if row["exif_json"] is not None else None),
-                province=(str(row["province"]) if row["province"] is not None else None),
-                city=(str(row["city"]) if row["city"] is not None else None),
-                district=(str(row["district"]) if row["district"] is not None else None),
-                place=(str(row["place"]) if row["place"] is not None else None),
-                thumb_grid=(str(row["thumb_grid"]) if row["thumb_grid"] is not None else None),
+                exif_json=row["exif_json"],
+                province=province,
+                city=photo.city,
+                district=district,
+                place=photo.place,
+                thumb_grid=photo.thumb_grid,
             )
-    for library_photos in by_library.values():
-        _apply_group_species_consensus(library_photos)
     return [
-        projected_by_id[str(row["id"])]
-        for row in target_rows
-        if str(row["id"]) in projected_by_id
+        projected_by_id[str(row["id"])] for row in target_rows if str(row["id"]) in projected_by_id
     ]
 
 
@@ -504,8 +227,7 @@ async def _load_geo_photos(
 
     async with db.read_snapshot() as conn:
         async with conn.execute(
-            _ARCHIVE_PHOTO_SELECT
-            + f"WHERE ({where_sql}) "
+            _ARCHIVE_PHOTO_SELECT + f"WHERE ({where_sql}) "
             "AND ar.pipeline_version IS NOT NULL "
             "AND ar.bird_count > 0 "
             "AND COALESCE(pd.decision, ar.grade) IN ('select', 'usable', 'record') "
@@ -517,9 +239,8 @@ async def _load_geo_photos(
         if not target_rows:
             return []
 
-        # Expand touched (library_id, scene_id) groups across ALL analyzed photos in those
-        # scenes before computing group species consensus so filtering by grade/geo never
-        # alters scene consensus relative to the library/selection view.
+        # Include the whole scene. Pending photos contribute to its time span
+        # even though they have no species vote and cannot be archive targets.
         target_ids = {str(r["id"]) for r in target_rows}
         scenes_by_library: dict[str, set[int]] = {}
         for r in target_rows:
@@ -535,7 +256,6 @@ async def _load_geo_photos(
                 async with conn.execute(
                     _ARCHIVE_PHOTO_SELECT
                     + f"WHERE p.library_id = ? AND p.scene_id IN ({placeholders}) "
-                    "AND ar.pipeline_version IS NOT NULL "
                     "ORDER BY p.file_mtime ASC, p.id ASC",
                     (lib_id, *chunk),
                 ) as cur:
@@ -543,13 +263,50 @@ async def _load_geo_photos(
                         context_by_id.setdefault(str(r["id"]), r)
 
         all_context_rows = list(context_by_id.values())
-        overrides = await _list_overrides_for_photos(
-            db, [str(row["id"]) for row in all_context_rows], connection=conn
-        )
+        ids_by_library: dict[str, list[str]] = {}
+        for row in all_context_rows:
+            ids_by_library.setdefault(str(row["library_id"]), []).append(str(row["id"]))
+        overrides: dict[str, list[SpeciesOverrideRecord]] = {}
+        for lib_id, ids in ids_by_library.items():
+            overrides.update(await list_species_overrides(db, lib_id, ids, connection=conn))
 
     return await asyncio.to_thread(
         _project_geo_rows_sync, all_context_rows, target_rows, target_ids, overrides
     )
+
+
+async def _load_region_photos(
+    db: Database, province: str, city: str | None = None
+) -> list[_GeoPhoto]:
+    is_direct = province in _DIRECT_CONTROLLED_PROVINCES
+    if is_direct and city == province:
+        city = None  # Legacy clients request all districts using the municipality name.
+    where = "p.province = ?"
+    params: tuple[object, ...] = (province,)
+    if city is not None:
+        area = "p.district" if is_direct else "p.city"
+        condition = f"{area} = ?"
+        if city == _UNKNOWN_AREA:
+            condition = f"({condition} OR {area} IS NULL OR {area} = '')"
+        where += f" AND {condition}"
+        params += (city,)
+
+    for country, (region, districts) in OFFLINE_SARS.items():
+        if region != province:
+            continue
+        # Include only the raw keys for the requested map bucket, in the
+        # same snapshot as records already using canonical province names.
+        keys = [key for key, name in districts.items() if city is None or city == name]
+        raw = ["p.province IS NULL"] if city in (None, _UNKNOWN_AREA) else []
+        if keys:
+            raw.append(f"p.province IN ({','.join('?' for _ in keys)})")
+        if raw:
+            where += (
+                " OR (p.country = ? AND p.city IS NULL AND p.district IS NULL "
+                f"AND p.place IS NULL AND ({' OR '.join(raw)}))"
+            )
+            params += (country, *keys)
+    return await _load_geo_photos(db, where, params)
 
 
 def _get_geo_cache(key: str) -> Any | None:
@@ -558,20 +315,6 @@ def _get_geo_cache(key: str) -> Any | None:
 
 def _set_geo_cache(key: str, value: Any, *, expected_generation: int | None = None) -> Any:
     return archive_cache.put(key, value, expected_generation=expected_generation)
-
-
-def _species_from_candidate(
-    candidate: dict[str, Any], fallback_name: str | None
-) -> GeoSpecies | None:
-    latin = candidate.get("canonical_sci")
-    name = candidate.get("canonical_zh") or candidate.get("canonical_en") or fallback_name or latin
-    if not name and not latin:
-        return None
-    return GeoSpecies(
-        name=str(name),
-        latin_name=str(latin) if latin else None,
-        english_name=(str(candidate["canonical_en"]) if candidate.get("canonical_en") else None),
-    )
 
 
 def _archive_species_for_photo(photo: PhotoRow) -> list[GeoSpecies]:
@@ -591,23 +334,13 @@ def _archive_species_for_photo(photo: PhotoRow) -> list[GeoSpecies]:
     for detection in detections:
         if detection.species_source not in ARCHIVE_SPECIES_SOURCES:
             continue
-        species: GeoSpecies | None = None
-        for candidate in detection.species_candidates:
-            if (
-                detection.species_latin
-                and candidate.get("canonical_sci") != detection.species_latin
-            ):
-                continue
-            species = _species_from_candidate(candidate, detection.species)
-            break
-        if species is None and (detection.species or detection.species_latin):
-            species = GeoSpecies(
-                name=detection.species or detection.species_latin or "",
-                latin_name=detection.species_latin,
-                english_name=detection.species_english,
-            )
-        if species is None:
+        if not (detection.species or detection.species_latin):
             continue
+        species = GeoSpecies(
+            name=detection.species or detection.species_latin or "",
+            latin_name=detection.species_latin,
+            english_name=detection.species_english,
+        )
         key = species.latin_name or f"name:{species.name}"
         if key in seen:
             continue
@@ -696,10 +429,8 @@ async def geo_summary(request: Request) -> GeoSummary:
         async with conn.execute("SELECT COUNT(*) AS total FROM photos") as cur:
             total_row = await cur.fetchone()
         async with conn.execute(
-            "SELECT exif_json, country FROM photos "
-            "WHERE (exif_json LIKE '%\"GPSLatitude\"%' "
-            "AND exif_json LIKE '%\"GPSLongitude\"%') "
-            "OR country IS NOT NULL",
+            f"SELECT exif_json, country FROM photos WHERE {GPS_CANDIDATE_SQL} "
+            "AND input_needs_scan=0",
         ) as cur:
             rows = list(await cur.fetchall())
 
@@ -725,10 +456,12 @@ async def geo_provinces(request: Request) -> list[GeoProvinceRow]:
         return cached
 
     cache_gen = archive_cache.generation()
-    photos = await _load_geo_photos(db, "p.province IS NOT NULL")
+    photos = await _load_geo_photos(
+        db, "p.province IS NOT NULL OR p.country IN (?, ?)", tuple(OFFLINE_SARS)
+    )
     by_province: dict[str, dict[str, Any]] = {}
     for item in photos:
-        if not item.province:
+        if not item.province or _gps_from_exif(item.exif_json) is None:
             continue
         species = _archive_species_for_photo(item.photo)
         if not species:
@@ -772,21 +505,15 @@ async def geo_cities(
 
     cache_gen = archive_cache.generation()
     is_direct = province in _DIRECT_CONTROLLED_PROVINCES
-    if is_direct:
-        # 直辖市/特别行政区:按 district 聚合,放到 GeoCityRow.city 里返回。
-        # district 缺失时回退到一个明确的"未知区域"桶,而不是丢弃。
-        photos = await _load_geo_photos(db, "p.province = ?", (province,))
-    else:
-        photos = await _load_geo_photos(db, "p.province = ? AND p.city IS NOT NULL", (province,))
+    # Offline GeoNames may only resolve a province. Keep these photos reachable
+    # through the same fallback as municipalities with missing districts.
+    photos = await _load_region_photos(db, province)
 
     by_bucket: dict[str, dict[str, Any]] = {}
     for item in photos:
-        if is_direct:
-            bucket_key = item.district or "未知区域"
-        else:
-            if not item.city:
-                continue
-            bucket_key = item.city
+        if _gps_from_exif(item.exif_json) is None:
+            continue
+        bucket_key = (item.district if is_direct else item.city) or _UNKNOWN_AREA
         species = _archive_species_for_photo(item.photo)
         if not species:
             continue
@@ -832,22 +559,7 @@ async def geo_spots(
         return cached
 
     cache_gen = archive_cache.generation()
-    if province in _DIRECT_CONTROLLED_PROVINCES:
-        if city == province:
-            # 兼容老调用方式(直辖市 city = province):返回该省所有照片,不做 district
-            # 二级过滤。新前端会传 district 名作 city 实现真正的市级钻取。
-            photos = await _load_geo_photos(db, "p.province = ?", (province,))
-        elif city == "未知区域":
-            # geo_cities 把 district 为空或 NULL 的归到"未知区域"桶,这里反向匹配
-            photos = await _load_geo_photos(
-                db, "p.province = ? AND (p.district IS NULL OR p.district = '')", (province,)
-            )
-        else:
-            photos = await _load_geo_photos(
-                db, "p.province = ? AND p.district = ?", (province, city)
-            )
-    else:
-        photos = await _load_geo_photos(db, "p.province = ? AND p.city = ?", (province, city))
+    photos = await _load_region_photos(db, province, city)
 
     spots: dict[str, dict[str, Any]] = {}
     for item in photos:

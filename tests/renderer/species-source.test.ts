@@ -7,13 +7,16 @@
  * 之前一律展示 (b) 文案,在 (a) 场景跟 head ✓ UI 直接矛盾(用户实测截图)。
  * 现在 speciesSourceDetail / speciesSourceBadge 按实际成因分流,本测试锁定行为。
  */
+import { createInstance } from 'i18next'
 import { describe, expect, it } from 'vitest'
 
 import { speciesSourceBadge, speciesSourceDetail } from '@/lib/species-source'
 import type { PhotoRecord } from '@/lib/workspace-types'
 
 type Detection = NonNullable<PhotoRecord['birdDetections']>[number]
-const tFake = (key: string): string => key
+const translations = createInstance()
+void translations.init({ lng: 'cimode', resources: {}, initAsync: false })
+const tFake = translations.t
 
 function makePhoto(overrides: Partial<PhotoRecord> = {}): PhotoRecord {
   return {
@@ -95,6 +98,18 @@ function makeDetection(overrides: Partial<Detection> = {}): Detection {
 }
 
 describe('speciesSourceDetail — model_unconfirmed cause differentiation', () => {
+  it('不借用主鸟的待审原因或姿态', () => {
+    const photo = makePhoto({
+      birdCount: 2,
+      candidateRecognitionState: 'uncertain',
+      bestPose: { head_visible: true, eye_visible: true },
+    })
+    const detection = makeDetection({ index: 1, isBest: false, pose: null })
+    expect(speciesSourceDetail(photo, tFake, detection)).toBe(
+      'selection.speciesSource.unconfirmedHeadDetail',
+    )
+  })
+
   it('reject head uncertain → uncertain 文案', () => {
     const photo = makePhoto()
     const detection = makeDetection({

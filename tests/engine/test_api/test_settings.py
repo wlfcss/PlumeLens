@@ -146,3 +146,28 @@ async def test_clear_history_removes_app_owned_records(settings_client) -> None:
     async with db.conn.execute("SELECT COUNT(*) AS c FROM libraries") as cur:
         row = await cur.fetchone()
     assert int(row["c"]) == 0
+
+
+async def test_clear_history_waits_for_export_writers(settings_client, monkeypatch) -> None:
+    from engine.services import exporter
+
+    client, db, tmp_path = settings_client
+    await db.conn.execute(
+        "INSERT INTO libraries (id,display_name,parent_path,root_path,created_at,last_opened_at)"
+        " VALUES ('lib','Test','/test','/test/src','now','now')"
+    )
+    await db.conn.commit()
+    jobs = tmp_path / "export_jobs"
+    jobs.mkdir()
+    snapshot = jobs / "still-writing.json"
+    snapshot.write_text("{}")
+
+    async def still_running():
+        return False
+
+    monkeypatch.setattr(exporter, "wait_for_export_jobs", still_running)
+    response = await client.post("/settings/history/clear", json={"confirm": True})
+    assert response.status_code == 409
+    assert snapshot.is_file()
+    async with db.conn.execute("SELECT id FROM libraries") as cursor:
+        assert (await cursor.fetchone())["id"] == "lib"

@@ -18,13 +18,19 @@ import structlog
 from engine.core.database import Database
 from engine.pipeline.manager import PipelineManager
 from engine.services.analyzer import SourceChangedError, StalePhotoInputError, analyze_photo
+from engine.services.photo_input import mark_library_missing_if_offline
 from engine.services.queue import (
     IllegalTransitionError,
+    LostTaskClaimError,
+    Task,
     TaskStatus,
+    get_run_desired_state,
     get_stats,
     get_task_force_rerun,
     mark_failed_with_retry,
+    pause_library,
     pick_next,
+    require_current_claim,
     transition,
 )
 
@@ -118,7 +124,7 @@ async def mark_library_analysis_idle(db: Database, library_id: str) -> None:
 
         await db.conn.execute(
             "UPDATE analysis_runs SET desired_state='completed' WHERE library_id=? "
-            "AND desired_state='running'",
+            "AND desired_state IN ('running','paused')",
             (library_id,),
         )
         finished = (
@@ -138,6 +144,27 @@ async def mark_library_analysis_idle(db: Database, library_id: str) -> None:
                 "WHERE id = ? AND status NOT IN ('path_missing', 'error')",
                 ("ready", library_id),
             )
+
+
+async def _handle_task_error(db: Database, task: Task, error: Exception) -> None:
+    # A disconnected library should wait for relink/resume. Never consume all
+    # retry attempts or invalidate the remaining photos because a drive is gone.
+    offline = isinstance(error, OSError | SourceChangedError) and (
+        await mark_library_missing_if_offline(db, task.photo_id)
+    )
+    async with db.transaction():
+        await require_current_claim(db, task)
+        if offline:
+            # A newer run can already exist while a cancelled attempt finishes.
+            if await get_run_desired_state(db, task.run_id) == "cancelled":
+                await transition(db, task.id, TaskStatus.CANCELLED)
+            else:
+                await pause_library(db, task.library_id)
+                await transition(db, task.id, TaskStatus.PAUSED)
+        elif isinstance(error, StalePhotoInputError) and not isinstance(error, SourceChangedError):
+            await transition(db, task.id, TaskStatus.CANCELLED)
+        else:
+            await mark_failed_with_retry(db, task.id, str(error))
 
 
 async def run_one_task(
@@ -175,58 +202,31 @@ async def run_one_task(
             task.photo_id,
             force_rerun=force_rerun or await get_task_force_rerun(db, task),
             expected_input_revision=task.input_revision,
+            claim=task,
         )
-        await transition(db, task.id, TaskStatus.COMPLETED)
-        return True
-    except SourceChangedError as e:
-        logger.warning(
-            "Task failed due to unscanned source change",
-            task_id=task.id,
-            photo_id=task.photo_id,
-            error=str(e),
-        )
-        try:
-            await mark_failed_with_retry(db, task.id, str(e))
-        except Exception:
-            with suppress(IllegalTransitionError):
-                await transition(db, task.id, TaskStatus.CANCELLED)
-        return True
-    except StalePhotoInputError as e:
-        logger.info(
-            "Task superseded by input change",
-            task_id=task.id,
-            photo_id=task.photo_id,
-            reason=str(e),
-        )
-        with suppress(IllegalTransitionError):
-            await transition(db, task.id, TaskStatus.CANCELLED)
-        return True
-    except IllegalTransitionError:
-        logger.exception("Illegal transition in worker", task_id=task.id)
-        return True
-    except Exception as e:
+        async with db.transaction():
+            await require_current_claim(db, task)
+            await transition(db, task.id, TaskStatus.COMPLETED)
+    except LostTaskClaimError:
+        logger.info("Ignoring superseded analysis attempt", task_id=task.id)
+    except Exception as exc:
         logger.warning(
             "Task failed",
             task_id=task.id,
             photo_id=task.photo_id,
-            error=str(e),
+            error=str(exc),
         )
         try:
-            await mark_failed_with_retry(db, task.id, str(e))
+            await _handle_task_error(db, task, exc)
+        except IllegalTransitionError:
+            logger.info("Ignoring superseded task failure", task_id=task.id)
         except Exception:
-            logger.exception(
-                "mark_failed_with_retry failed — falling back to CANCELLED",
-                task_id=task.id,
-                photo_id=task.photo_id,
-            )
-            try:
-                await transition(db, task.id, TaskStatus.CANCELLED)
-            except Exception:
-                logger.exception(
-                    "CRITICAL: cannot mark task CANCELLED either, task is stuck",
-                    task_id=task.id,
-                )
-        return True
+            logger.exception("Failed to update task, falling back to cancellation", task_id=task.id)
+            with suppress(IllegalTransitionError):
+                async with db.transaction():
+                    await require_current_claim(db, task)
+                    await transition(db, task.id, TaskStatus.CANCELLED)
+    return True
 
 
 async def _drain_queue(

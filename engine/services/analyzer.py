@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import aiosqlite
 import structlog
 
 from engine.core.database import Database
@@ -35,6 +36,7 @@ from engine.services.photo_input import (
     mark_source_changed,
     source_fingerprint,
 )
+from engine.services.queue import Task
 from engine.services.scanner import _light_fingerprint, _sha256_file
 
 logger = structlog.stdlib.get_logger()
@@ -117,27 +119,7 @@ async def analyze_photo(
     *,
     force_rerun: bool = False,
     expected_input_revision: int | None = None,
-) -> AnalysisOutcome:
-    try:
-        return await _analyze_photo(
-            db,
-            pipeline,
-            photo_id,
-            force_rerun=force_rerun,
-            expected_input_revision=expected_input_revision,
-        )
-    except SourceChangedError as exc:
-        await mark_source_changed(db, exc.photo_id, exc.input_revision)
-        raise
-
-
-async def _analyze_photo(
-    db: Database,
-    pipeline: PipelineManager,
-    photo_id: str,
-    *,
-    force_rerun: bool = False,
-    expected_input_revision: int | None = None,
+    claim: Task | None = None,
 ) -> AnalysisOutcome:
     """Analyze one photo, using cache if available.
 
@@ -162,7 +144,8 @@ async def _analyze_photo(
         conn.execute(
             "SELECT p.*, (SELECT source_fingerprint FROM analysis_results ar "
             "WHERE ar.photo_id=p.id "
-            "AND ar.is_active=1 AND ar.input_revision=p.input_revision LIMIT 1) "
+            "AND ar.is_active=1 AND ar.input_revision=p.input_revision "
+            "AND ar.input_hash IS p.file_hash LIMIT 1) "
             "AS previous_fingerprint "
             "FROM photos p WHERE p.id=?",
             (photo_id,),
@@ -172,6 +155,40 @@ async def _analyze_photo(
     if row is None:
         msg = f"Photo not found: {photo_id}"
         raise RuntimeError(msg)
+    try:
+        return await _analyze_photo(
+            db,
+            pipeline,
+            photo_id,
+            row,
+            t_total_start,
+            force_rerun=force_rerun,
+            expected_input_revision=expected_input_revision,
+            claim=claim,
+        )
+    except SourceChangedError as exc:
+        # Also covers source checks in store_result after waiting for a writer.
+        await mark_source_changed(
+            db,
+            exc.photo_id,
+            exc.input_revision,
+            expected_scan_fingerprint=row["scan_fingerprint"],
+            claim=claim,
+        )
+        raise
+
+
+async def _analyze_photo(
+    db: Database,
+    pipeline: PipelineManager,
+    photo_id: str,
+    row: aiosqlite.Row,
+    t_total_start: float,
+    *,
+    force_rerun: bool,
+    expected_input_revision: int | None,
+    claim: Task | None,
+) -> AnalysisOutcome:
     library_id = str(row["library_id"])
     file_path = Path(str(row["file_path"]))
     companion_raw = row["companion_path"]
@@ -188,7 +205,10 @@ async def _analyze_photo(
         raise StalePhotoInputError(f"Photo changed after task claim: {photo_id}")
     t_fp_start = time.perf_counter()
     before = await asyncio.to_thread(source_fingerprint, file_path, companion_path)
-    if row["previous_fingerprint"] and before != row["previous_fingerprint"]:
+    if any(
+        recorded and before != recorded
+        for recorded in (row["scan_fingerprint"], row["previous_fingerprint"])
+    ):
         raise SourceChangedError(photo_id, revision, "Recorded source identity changed")
     try:
         current_size, current_mtime = await asyncio.to_thread(_light_fingerprint, file_path)
@@ -206,6 +226,18 @@ async def _analyze_photo(
             row["companion_mtime"] is not None and comp_mtime != row["companion_mtime"]
         ):
             raise SourceChangedError(photo_id, revision, "Companion source metadata changed")
+    recorded_hash = str(row["file_hash"] or "")
+    has_sha = len(recorded_hash) == 64 and all(
+        c in "0123456789abcdef" for c in recorded_hash.lower()
+    )
+    # Legacy rows may have only a SHA. Check it before a cache hit or
+    # RAW fallback can associate the current source with an older result.
+    if (
+        has_sha
+        and row["scan_fingerprint"] is None
+        and await asyncio.to_thread(_sha256_file, file_path) != recorded_hash
+    ):
+        raise SourceChangedError(photo_id, revision, "Primary source SHA-256 changed")
     t_fp_ms = (time.perf_counter() - t_fp_start) * 1000
     analyzed_source = file_path
     current_version = pipeline.pipeline_version
@@ -228,7 +260,9 @@ async def _analyze_photo(
                 photo_id,
                 cached,
                 expected_input_revision=revision,
+                expected_input_hash=row["file_hash"],
                 fingerprint=before,
+                claim=claim,
             )
             t_store_ms = (time.perf_counter() - t_store_start) * 1000
             total_ms = (time.perf_counter() - t_total_start) * 1000
@@ -352,12 +386,7 @@ async def _analyze_photo(
     after = await asyncio.to_thread(source_fingerprint, file_path, companion_path)
     if before != after:
         raise SourceChangedError(photo_id, revision, "Photo changed during inference")
-    recorded_hash = str(row["file_hash"]) if row["file_hash"] else ""
-    if (
-        analyzed_source == file_path
-        and len(recorded_hash) == 64
-        and all(c in "0123456789abcdef" for c in recorded_hash.lower())
-    ):
+    if analyzed_source == file_path and has_sha:
         # Primary file size/mtime matched the scanned row before inference and its
         # stat fingerprint did not change during inference; reuse the persisted SHA-256
         # instead of re-reading a 50 MB RAW file from disk a second time.
@@ -370,9 +399,11 @@ async def _analyze_photo(
         photo_id,
         result,
         expected_input_revision=revision,
+        expected_input_hash=row["file_hash"],
         source_path=str(analyzed_source),
         source_hash=source_hash,
         fingerprint=before,
+        claim=claim,
     )
     t_store_ms = (time.perf_counter() - t_store_start) * 1000
     total_ms = (time.perf_counter() - t_total_start) * 1000

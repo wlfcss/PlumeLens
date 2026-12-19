@@ -8,7 +8,7 @@
   4. Nominatim (OSM,无需 key)                    — 国际开放,国内访问不稳
   5. 离线 cities1000(GeoNames,bundled)          — 永远兜底,只能给城市级
 
-每个 provider 设 2s 超时,失败/超时立刻切下一个。结果 LRU 缓存(round 到 ~10m
+每个 provider 独立超时,失败/超时立刻切下一个。结果 LRU 缓存(round 到 ~110m
 精度),同一场景照片共用查询。
 """
 
@@ -24,10 +24,12 @@ import urllib.request
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 import numpy as np
 import structlog
+
+from engine.services.gps import is_valid_coord as _is_valid_coord
 
 logger = structlog.stdlib.get_logger()
 
@@ -50,7 +52,7 @@ _OFFLINE_MAX_DIST_DEG2 = 1.0
 # 给三方 API 服务商。Round-trip 后写回 db 的 country/province/city/place 字段
 # 是从 provider 回包派生的(行政区),lat/lon 字段保留原始精度(本地数据)。
 # 改这个常量请同步:
-#   - cache key 精度 (4 位 ≈ 11m,比 fuzz 精度更高 → fuzz 后仍能命中 cache)
+#   - cache key 精度 (3 位，与在线请求一致)
 #   - 离线 provider (使用原始坐标,因为不发出网络)
 _NETWORK_GPS_PRECISION = 3
 
@@ -60,23 +62,12 @@ def _fuzz_for_network(lat: float, lon: float) -> tuple[float, float]:
     return round(lat, _NETWORK_GPS_PRECISION), round(lon, _NETWORK_GPS_PRECISION)
 
 
-def _is_valid_coord(lat: float, lon: float) -> bool:
-    """挡掉 NaN/Inf/越界/(0,0) Null Island — 损坏 EXIF 常见伪造值,污染 cache 即误。"""
-    import math
-
-    if not (math.isfinite(lat) and math.isfinite(lon)):
-        return False
-    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-        return False
-    # (0,0) 是 EXIF DMS 全 0 的产物(损坏的 GPS),实际海面无意义
-    return not (abs(lat) < 0.001 and abs(lon) < 0.001)
-
-
 class GeocodeResult(TypedDict):
     display_name: str  # 人类可读地址(各 provider 格式不同)
     source: str  # provider 标识(amap / baidu / tencent / nominatim / offline)
     lat: float
     lon: float
+    offline_location: NotRequired[tuple[str, str, str]]
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +82,8 @@ _cache: OrderedDict[tuple[int, int, str], GeocodeResult | None] = OrderedDict()
 def _cache_key(lat: float, lon: float, lang: str) -> tuple[int, int, str]:
     # 10 ** _NETWORK_GPS_PRECISION 把 round(lat, 3) 转成整数 key,避免 float 比较坑。
     scale = 10**_NETWORK_GPS_PRECISION
-    return (round(lat * scale), round(lon * scale), lang)
+    flat, flon = _fuzz_for_network(lat, lon)
+    return (round(flat * scale), round(flon * scale), lang)
 
 
 def _cache_get(key: tuple[int, int, str]) -> GeocodeResult | None | object:
@@ -300,9 +292,9 @@ def _load_offline() -> tuple[np.ndarray, list[dict[str, Any]]] | None:
         logger.warning("Offline geocoding data missing", path=str(path))
         return None
     try:
-        npz = np.load(str(path), allow_pickle=True)
-        coords = np.asarray(npz["coords"], dtype=np.float32)
-        meta_arr = npz["meta"]
+        with np.load(str(path), allow_pickle=True) as npz:
+            coords = np.asarray(npz["coords"], dtype=np.float32)
+            meta_arr = npz["meta"]
         # meta 是 object array,转 list[dict]
         meta_list: list[dict[str, Any]] = [dict(m) for m in meta_arr]
         return coords, meta_list
@@ -333,7 +325,8 @@ async def _provider_offline(lat: float, lon: float, lang: str) -> GeocodeResult 
         # Equirectangular distance with cosine longitude correction — 只为找 nearest
         # neighbor,不需要精确大圆距离;城市间间距通常 > 1km,误差可忽略。
         d_lat = coords[:, 0] - lat
-        d_lon = (coords[:, 1] - lon) * np.cos(np.radians(lat))
+        delta = np.abs(coords[:, 1] - lon)
+        d_lon = np.minimum(delta, 360 - delta) * np.cos(np.radians(lat))
         sq = d_lat * d_lat + d_lon * d_lon
         i = int(np.argmin(sq))
         return i, float(sq[i])
@@ -348,6 +341,11 @@ async def _provider_offline(lat: float, lon: float, lang: str) -> GeocodeResult 
     return GeocodeResult(
         display_name=" ".join(parts) if parts else "(unknown)",
         source="offline",
+        offline_location=(
+            str(entry.get("country") or "").strip(),
+            str(entry.get("admin1") or "").strip(),
+            str(entry.get("admin2") or "").strip(),
+        ),
         lat=lat,
         lon=lon,
     )
@@ -383,9 +381,7 @@ async def reverse(lat: float, lon: float, lang: str = "zh-CN") -> GeocodeResult 
         # 独 10s 预算,允许 ~7 个并发 caller 通过排队成功;超出仍旧 fall through 到
         # offline。其他 provider 直接 HTTP,3s 足够。
         timeout = (
-            NOMINATIM_QUEUE_TIMEOUT_SEC
-            if provider is _provider_nominatim
-            else TIMEOUT_SEC + 0.5
+            NOMINATIM_QUEUE_TIMEOUT_SEC if provider is _provider_nominatim else TIMEOUT_SEC + 0.5
         )
         try:
             result = await asyncio.wait_for(provider(lat, lon, lang), timeout=timeout)
@@ -393,8 +389,6 @@ async def reverse(lat: float, lon: float, lang: str = "zh-CN") -> GeocodeResult 
             await logger.awarning(
                 "Geocoding provider timeout",
                 provider=provider.__name__,
-                lat=lat,
-                lon=lon,
                 timeout_sec=timeout,
             )
             continue

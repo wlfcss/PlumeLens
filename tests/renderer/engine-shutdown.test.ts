@@ -20,6 +20,22 @@ afterEach(() => {
 })
 
 describe('engine shutdown coordination', () => {
+  it('keeps waiting for exit and escalates when requesting graceful shutdown fails', async () => {
+    vi.useFakeTimers()
+    const child = new FakeChild()
+    const signal = vi.spyOn(process, 'kill').mockReturnValue(true)
+    const forced = vi.fn()
+    const pending = terminateEngine(child as unknown as ChildProcess, forced, 1_000, 'darwin')
+    child.emit('error', new Error('signal failed'))
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(signal).toHaveBeenLastCalledWith(-child.pid, 'SIGKILL')
+    expect(forced).toHaveBeenCalledOnce()
+    child.exitCode = 1
+    child.emit('exit', 1, null)
+    await pending
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('requests graceful Windows shutdown over stdin without signalling the process', async () => {
     const child = new FakeChild()
     const stdin = { writable: true, end: vi.fn() }

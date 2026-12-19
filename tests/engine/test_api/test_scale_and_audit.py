@@ -282,7 +282,9 @@ def test_unique_dest_avoids_quadratic_suffixes(tmp_path: Path) -> None:
     (tmp_path / "IMG_0001.JPG").write_bytes(b"a")
     (tmp_path / "IMG_0001-1.JPG").write_bytes(b"b")
     (tmp_path / "IMG_0001-2.JPG").write_bytes(b"c")
-    used: set[Path] = set()
+    used: set[str] = set()
     candidate = _unique_dest(tmp_path, Path("IMG_0001.JPG"), used)
     assert candidate.name == "IMG_0001-3.JPG"
-    assert Path("IMG_0001-3.JPG") in used
+    assert "img_0001-3.jpg" in used
+    assert _unique_dest(tmp_path, Path("IMG_0001.JPG"), used).name == "IMG_0001-4.JPG"
+    assert _unique_dest(tmp_path, Path("img_0001-3.jpg"), used).name == "img_0001-3-1.jpg"

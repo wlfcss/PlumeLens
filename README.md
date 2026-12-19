@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/wlfcss/PlumeLens/actions/workflows/ci.yml"><img alt="CI 质量检查" src="https://github.com/wlfcss/PlumeLens/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/wlfcss/PlumeLens/actions/workflows/mac-build.yml"><img alt="macOS 构建状态" src="https://github.com/wlfcss/PlumeLens/actions/workflows/mac-build.yml/badge.svg"></a>
-  <img alt="版本 0.7.10" src="https://img.shields.io/badge/version-0.7.10-white">
+  <img alt="版本 0.7.11" src="https://img.shields.io/badge/version-0.7.11-white">
   <img alt="macOS 14+ arm64" src="https://img.shields.io/badge/platform-macOS%2014%2B%20arm64-111111">
   <a href="https://github.com/wlfcss/PlumeLens/actions/workflows/windows-build.yml"><img alt="Windows 构建状态" src="https://github.com/wlfcss/PlumeLens/actions/workflows/windows-build.yml/badge.svg"></a>
   <img alt="Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-111111">
@@ -23,16 +23,16 @@
 
 ## 下载安装
 
-发行版均随附本地分析所需的完整模型。请前往 [GitHub Releases](https://github.com/wlfcss/PlumeLens/releases) 按平台下载对应安装包与 `.sha256` 校验文件并置于同一目录：
+发行版均随附本地分析所需的完整模型。请前往 [GitHub Releases](https://github.com/wlfcss/PlumeLens/releases) 按平台下载安装包和 `.sha256` 校验文件，将两者放在同一目录。下表以 0.7.11 为例，实际文件名以发布页为准。
 
-| 平台                   | 获取方式                                                                                                                     | 安装说明                                        |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| macOS 14+ · Apple 芯片 | [0.7.10 Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.10)（`PlumeLens-0.7.10-arm64.dmg` + `.sha256`）       | 打开镜像，将 `PlumeLens.app` 拖入「应用程序」。 |
-| Windows x64            | [0.7.10 Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.10)（`PlumeLens-0.7.10-Windows-x64.zip` + `.sha256`） | 完整解压到独立文件夹，双击 `PlumeLens.exe`。    |
+| 平台                   | 获取方式                                                                                                            | 安装说明                                        |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| macOS 14+ · Apple 芯片 | [最新发行版](https://github.com/wlfcss/PlumeLens/releases/latest)（`PlumeLens-0.7.11-arm64.dmg` + `.sha256`）       | 打开镜像，将 `PlumeLens.app` 拖入「应用程序」。 |
+| Windows x64            | [最新发行版](https://github.com/wlfcss/PlumeLens/releases/latest)（`PlumeLens-0.7.11-Windows-x64.zip` + `.sha256`） | 完整解压到独立文件夹，双击 `PlumeLens.exe`。    |
 
-macOS 可在下载目录执行 `shasum -a 256 -c PlumeLens-0.7.10-arm64.dmg.sha256`。Windows 的校验命令和 AMD 加速设置见 [Windows 指南](WINDOWS.md)。
+macOS 可在下载目录执行 `shasum -a 256 -c PlumeLens-0.7.11-arm64.dmg.sha256`。Windows 的校验命令和 AMD 加速设置见 [Windows 指南](WINDOWS.md)。
 
-> **系统与升级兼容说明**：`0.7.9` 起 macOS 最低系统要求为 **macOS 14.0（Sonoma）+**（macOS 13 用户请继续使用 [0.7.8](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.8)）。从 `0.7.x` 原地升级会完整保留已有 SQLite 图库、历史分析结果、人工评级、人工物种修正与加密配置；升级后对老文件夹执行「开始分析」默认跳过已有有效分析结果的照片，仅分析新增或变更原片，且旧版 CoreML 编译缓存会在新引擎就绪后自动清理。
+> **升级前请先退出鉴翎并备份应用数据目录。** 0.7.11 首次打开时会升级图库数据库，已有的评级和鸟种修正会保留。首次更新旧文件夹可能需要更多时间核对原片。macOS 13 用户请继续使用 [0.7.8](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.8)。
 
 ## 主要功能
 
@@ -56,22 +56,23 @@ macOS 可在下载目录执行 `shasum -a 256 -c PlumeLens-0.7.10-arm64.dmg.sha2
 
 截图来自使用随附授权图片构建的演示图库，鸟种与评级已人工确认。图片作者及许可见[第三方图片归因](resources/species-artwork/THIRD_PARTY_ATTRIBUTIONS.md)。
 
-## 0.7.10 更新
+## 0.7.11 更新
 
-- 选片新增「每组留」和成就清单鸟种快捷筛选。筛选与导出使用相同的组内排序。
-- 多鸟照片按最终档位选择主鸟。复核显示头眼局部清晰度与分析阶段诊断。
-- Windows 按启动阶段判断超时。GPU 初始化失败时可回退 CPU，模型加载阶段崩溃后可用全 CPU 模式重试。
+- A/B 对比时可以在两侧分别选鸟。重新分析后，清除一只鸟的标注不会再误删其他鸟的标注。
+- 重新关联文件夹后，缺少个别照片也能导出其余照片。不同文件夹里的同名照片合并导出时，JPEG、RAW 和 XMP 会保持配对。
+- 羽迹地图会在地点解析完成后自动刷新。没有匹配到城市的照片仍可从列表查看。
 
-[0.7.10 发布说明](docs/releases/0.7.10.md) · [完整更新日志](CHANGELOG.md) · [GitHub Release](https://github.com/wlfcss/PlumeLens/releases/tag/v0.7.10)
+[0.7.11 发布说明](docs/releases/0.7.11.md) · [完整更新日志](CHANGELOG.md) · [下载已发布版本](https://github.com/wlfcss/PlumeLens/releases/latest)
 
-| 历史版本 | 主要更新                                               |
-| -------- | ------------------------------------------------------ |
-| 0.7.9    | Electron 45、日志与诊断、A/B 复核、Lightroom 导出预设  |
-| 0.7.8    | Windows x64 便携包、AMD 原生加速、RAW 预览与资源自适应 |
-| 0.7.7    | 鸟种多选与筛选导出、人工复核及任务恢复                 |
-| 0.7.6    | 后台导出、格式选择、工作集文件夹移除                   |
-| 0.7.5    | 前端结构整理、离线鸟种封面、安全与测试完善             |
-| 0.7.0    | DINOv3 species v4、姿态与飞版分析、复核及羽迹功能更新  |
+| 历史版本                          | 主要更新                                               |
+| --------------------------------- | ------------------------------------------------------ |
+| [0.7.10](docs/releases/0.7.10.md) | 连拍每组留片、头眼清晰度复核、Windows 冷启动           |
+| 0.7.9                             | Electron 45、日志与诊断、A/B 复核、Lightroom 导出预设  |
+| 0.7.8                             | Windows x64 便携包、AMD 原生加速、RAW 预览与资源自适应 |
+| 0.7.7                             | 鸟种多选与筛选导出、人工复核及任务恢复                 |
+| 0.7.6                             | 后台导出、格式选择、工作集文件夹移除                   |
+| 0.7.5                             | 前端结构整理、离线鸟种封面、安全与测试完善             |
+| 0.7.0                             | DINOv3 species v4、姿态与飞版分析、复核及羽迹功能更新  |
 
 ## 分析与分级
 

@@ -77,19 +77,25 @@ def delete_thumbnails_for_photos(photo_ids: Iterable[str], cache_root: Path) -> 
     单个文件删除失败不影响其余(权限/占用),只记账不抛。
     """
     removed = 0
-    for photo_id in photo_ids:
-        for kind in ("grid", "preview"):
-            paths = [cache_root / kind / f"{photo_id}.jpg"]
-            paths.extend((cache_root / kind).glob(f"{photo_id}-r*.jpg"))
-            for path in paths:
-                try:
-                    path.unlink()
-                except FileNotFoundError:
+    ids = set(photo_ids)
+    if not ids:
+        return 0
+    # One pass per directory, even when removing tens of thousands of photos.
+    for kind in ("grid", "preview"):
+        for path in (cache_root / kind).glob("*.jpg"):
+            stem = path.stem
+            if stem not in ids:
+                photo_id, _, revision = stem.rpartition("-r")
+                if photo_id not in ids or not revision.isdecimal():
                     continue
-                except OSError as e:
-                    logger.warning("Failed to delete thumbnail", path=str(path), error=str(e))
-                    continue
-                removed += 1
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                logger.warning("Failed to delete thumbnail", path=str(path), error=str(e))
+                continue
+            removed += 1
     return removed
 
 
@@ -100,10 +106,10 @@ def _resize_long_edge(img: Image.Image, long_edge: int) -> Image.Image:
         return img
     if w >= h:
         new_w = long_edge
-        new_h = int(round(h * long_edge / w))
+        new_h = max(1, round(h * long_edge / w))
     else:
         new_h = long_edge
-        new_w = int(round(w * long_edge / h))
+        new_w = max(1, round(w * long_edge / h))
     return img.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
 
@@ -270,13 +276,17 @@ async def ensure_thumbnails_for_photo(
     避免选片页对坏 JPG 永远空缩略图(虽然 pipeline 会 fallback 成功,但 thumbnail
     层之前没复用这个 fallback)。
     """
-    async with db.read_snapshot() as conn, conn.execute(
-        "SELECT p.file_path,p.companion_path,p.thumb_grid,p.thumb_preview,p.input_revision,"
-        "p.input_needs_scan,(SELECT source_fingerprint FROM analysis_results ar "
-        "WHERE ar.photo_id=p.id AND ar.is_active=1 AND ar.input_revision=p.input_revision "
-        "LIMIT 1) AS previous_fingerprint FROM photos p WHERE p.id=?",
-        (photo_id,),
-    ) as cur:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT p.file_path,p.companion_path,p.thumb_grid,p.thumb_preview,p.input_revision,"
+            "p.input_needs_scan,p.scan_fingerprint,(SELECT source_fingerprint "
+            "FROM analysis_results ar WHERE ar.photo_id=p.id AND ar.is_active=1 "
+            "AND ar.input_revision=p.input_revision LIMIT 1) AS previous_fingerprint "
+            "FROM photos p WHERE p.id=?",
+            (photo_id,),
+        ) as cur,
+    ):
         row = await cur.fetchone()
     if row is None:
         msg = f"Photo not found: {photo_id}"
@@ -291,8 +301,13 @@ async def ensure_thumbnails_for_photo(
     if row["input_needs_scan"]:
         return None
     fingerprint = await asyncio.to_thread(source_fingerprint, source, companion)
-    if row["previous_fingerprint"] and row["previous_fingerprint"] != fingerprint:
-        await mark_source_changed(db, photo_id, revision)
+    if any(
+        recorded and fingerprint != recorded
+        for recorded in (row["scan_fingerprint"], row["previous_fingerprint"])
+    ):
+        await mark_source_changed(
+            db, photo_id, revision, expected_scan_fingerprint=row["scan_fingerprint"]
+        )
         return None
     grid_rel = row["thumb_grid"]
     preview_rel = row["thumb_preview"]
@@ -329,17 +344,24 @@ async def ensure_thumbnails_for_photo(
         )
 
     if fingerprint != await asyncio.to_thread(source_fingerprint, source, companion):
-        await mark_source_changed(db, photo_id, revision)
+        await mark_source_changed(
+            db, photo_id, revision, expected_scan_fingerprint=row["scan_fingerprint"]
+        )
         return None
     grid_rel_str = f"grid/{thumbnail_id}.jpg"
     preview_rel_str = f"preview/{thumbnail_id}.jpg"
     async with db.transaction() as conn:
         if fingerprint != source_fingerprint(source, companion):
-            await mark_source_changed(db, photo_id, revision)
+            await mark_source_changed(
+                db, photo_id, revision, expected_scan_fingerprint=row["scan_fingerprint"]
+            )
             return None
+        # A parallel first analysis can fill a legacy NULL with exactly
+        # the fingerprint we decoded. Any other change still loses the write.
         async with conn.execute(
             "UPDATE photos SET thumb_grid=?,thumb_preview=? WHERE id=? AND input_revision=? "
-            "AND file_path=? AND companion_path IS ? RETURNING id",
+            "AND file_path=? AND companion_path IS ? AND input_needs_scan=0 "
+            "AND (scan_fingerprint IS ? OR (? IS NULL AND scan_fingerprint=?)) RETURNING id",
             (
                 grid_rel_str,
                 preview_rel_str,
@@ -347,6 +369,9 @@ async def ensure_thumbnails_for_photo(
                 revision,
                 str(source),
                 str(companion) if companion else None,
+                row["scan_fingerprint"],
+                row["scan_fingerprint"],
+                fingerprint,
             ),
         ) as cur:
             if await cur.fetchone() is None:
@@ -405,12 +430,15 @@ async def generate_library_thumbnails(
     batch_t0 = time.perf_counter()
     last_rowid = 0
     while True:
-        async with db.conn.execute(
-            "SELECT rowid AS scan_rowid, id, thumb_grid, thumb_preview "
-            "FROM photos WHERE library_id = ? AND rowid > ? "
-            "ORDER BY rowid LIMIT ?",
-            (library_id, last_rowid, batch_size),
-        ) as cur:
+        async with (
+            db.read_snapshot() as conn,
+            conn.execute(
+                "SELECT rowid AS scan_rowid, id, thumb_grid, thumb_preview "
+                "FROM photos WHERE library_id = ? AND rowid > ? "
+                "ORDER BY rowid LIMIT ?",
+                (library_id, last_rowid, batch_size),
+            ) as cur,
+        ):
             rows = list(await cur.fetchall())
         if not rows:
             break

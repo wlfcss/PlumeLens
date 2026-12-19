@@ -158,14 +158,16 @@ function recordRequests(page, origin, libraryPath, captureTrace) {
       const events = window.__PLUMELENS_BENCHMARK_TRACE__ ?? []
       const complete = new Map(
         events
-          .filter(({ name, area, status }) =>
-            name === 'api.transport_end' && area === 'library-detail' && status === 200,
+          .filter(
+            ({ name, area, status }) =>
+              name === 'api.transport_end' && area === 'library-detail' && status === 200,
           )
           .map(({ id, at }) => [id, at]),
       )
       return events
-        .filter(({ name, area, id }) =>
-          name === 'api.fetch_start' && area === 'library-detail' && complete.has(id),
+        .filter(
+          ({ name, area, id }) =>
+            name === 'api.fetch_start' && area === 'library-detail' && complete.has(id),
         )
         .map(({ id, at }) => ({
           start: performance.timeOrigin + at,
@@ -174,7 +176,9 @@ function recordRequests(page, origin, libraryPath, captureTrace) {
     })
     for (const item of pending) {
       const start = item.timing?.startTime ?? item.observedStartEpochMs
-      const sameRequest = completions.find(({ start: fetchStart }) => Math.abs(fetchStart - start) < 75)
+      const sameRequest = completions.find(
+        ({ start: fetchStart }) => Math.abs(fetchStart - start) < 75,
+      )
       if (!sameRequest) continue
       // Chromium may tell DevTools that a stream was aborted after the
       // renderer has fully consumed it. Retain both observations.
@@ -548,7 +552,9 @@ async function runRenderer({
     ...process.env,
     PLUMELENS_PYTHON: shim.path,
     PLUMELENS_E2E_DISABLE_CLOSE_CONFIRM: '1',
+    PLUMELENS_E2E_SKIP_LOG_CONSENT: '1',
   }
+  delete env.ELECTRON_RUN_AS_NODE
   delete env.ELECTRON_RENDERER_URL
   if (trace) env.PLUMELENS_BENCHMARK_TRACE = '1'
   else delete env.PLUMELENS_BENCHMARK_TRACE

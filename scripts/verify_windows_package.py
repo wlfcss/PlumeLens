@@ -38,15 +38,25 @@ def verify_package(
         package / "prepare-windows-gpu.cmd",
         package / "WINDOWS.md",
         package / "LICENSE",
+        resources / "models/manifest.json",
         resources / "models/species/LICENSE.md",
+        resources / "species-artwork/manifest.json",
+        resources / "species-artwork/THIRD_PARTY_ATTRIBUTIONS.md",
         resources / "third-party-notices/index.json",
     ]
     for path in required:
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing package file: {path}")
     models = resources / "models"
-    manifest_source = trusted_manifest if trusted_manifest is not None else models / "manifest.json"
-    assets = json.loads(manifest_source.read_text(encoding="utf-8"))["assets"]
+    packaged_manifest = models / "manifest.json"
+    manifest = json.loads(packaged_manifest.read_text(encoding="utf-8"))
+    if trusted_manifest is not None and manifest != json.loads(
+        trusted_manifest.read_text(encoding="utf-8")
+    ):
+        raise ValueError("Packaged model manifest differs from the trusted manifest")
+    assets = manifest.get("assets")
+    if not isinstance(assets, dict) or not assets:
+        raise ValueError("Empty or invalid packaged model manifest")
     cached_digests: dict[Path, str] = {}
 
     def cached_file_digest(path: Path) -> str:
@@ -67,7 +77,11 @@ def verify_package(
         ):
             raise ValueError(f"Packaged model SHA mismatch: {name}")
     sdk = engine / "_internal/_rocm_sdk_core"
-    if require_amd and not sdk.is_dir():
+    amd_runtime = any(
+        path.is_file() and path.suffix.lower() == ".dll" and path.stat().st_size
+        for path in sdk.rglob("*")
+    )
+    if require_amd and not amd_runtime:
         raise ValueError("AMD runtime was not packaged")
     if any(path.suffix.lower() in {".exe", ".lib", ".pdb"} for path in sdk.rglob("*")):
         raise ValueError("Development-only ROCm build tools were packaged")
@@ -80,7 +94,7 @@ def verify_package(
         "files": len(files),
         "unpacked_bytes": sum(path.stat().st_size for path in files.values()),
         "verified_models": len(assets),
-        "amd_runtime": sdk.is_dir(),
+        "amd_runtime": amd_runtime,
         "app_sha256": cached_file_digest(required[0]),
         "engine_sha256": cached_file_digest(required[1]),
     }

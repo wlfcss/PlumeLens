@@ -16,6 +16,7 @@
 import {
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -25,12 +26,16 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'fs'
-import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, stat as statAsync, writeFile as writeFileAsync } from 'fs/promises'
+import {
+  mkdir as mkdirAsync,
+  open as openAsync,
+  readdir as readdirAsync,
+  readFile as readFileAsync,
+  lstat as lstatAsync,
+  writeFile as writeFileAsync,
+} from 'fs/promises'
 import { dirname, join } from 'path'
-import type {
-  ClearLogsResult,
-  SystemProfileSnapshot,
-} from '../shared/client-log'
+import type { ClearLogsResult, SystemProfileSnapshot } from '../shared/client-log'
 import { redactText, type RedactorOptions } from './log-redactor'
 import { buildZipArchive, buildZipArchiveAsync, type ZipEntryInput } from './zip-writer'
 
@@ -44,94 +49,73 @@ export interface LogsStorageStats {
   crashCount: number
 }
 
-export function getLogsStorageStats(logsDir: string): LogsStorageStats {
-  if (!existsSync(logsDir)) {
-    return { totalBytes: 0, fileCount: 0, crashCount: 0 }
-  }
-  let totalBytes = 0
-  let fileCount = 0
-  let crashCount = 0
-
-  const walk = (dir: string, isCrashDir: boolean): void => {
-    let entries: string[]
-    try {
-      entries = readdirSync(dir)
-    } catch {
-      return
-    }
-    for (const name of entries) {
-      if (name === '.active-session.json') continue
-      const full = join(dir, name)
+// Restrict maintenance to the files the application owns. Do not recurse
+// into unrelated directories or follow links (including Windows junctions).
+function visitLogFiles(
+  logsDir: string,
+  visit: (path: string, size: number, crash: boolean) => void,
+): void {
+  if (!existsSync(logsDir) || !lstatSync(logsDir).isDirectory()) return
+  for (const crash of [false, true]) {
+    const dir = crash ? join(logsDir, 'crash') : logsDir
+    if (crash && (!existsSync(dir) || !lstatSync(dir).isDirectory())) continue
+    const pattern = crash
+      ? /^(client|engine)-.+\.txt$/
+      : /^(?:(client|engine)\.jsonl(?:\.\d+)?|engine\.stderr\..+\.log|electron\.log(?:\.old)?|system-profile\.json)$/
+    for (const name of readdirSync(dir)) {
+      if (!pattern.test(name)) continue
+      const file = join(dir, name)
       try {
-        const st = statSync(full)
-        if (st.isDirectory()) {
-          walk(full, isCrashDir || name === 'crash')
-        } else if (st.isFile()) {
-          totalBytes += st.size
-          fileCount += 1
-          if (isCrashDir) crashCount += 1
-        }
-      } catch {
-        /* ignore disappearing files */
+        const st = lstatSync(file)
+        if (st.isFile()) visit(file, st.size, crash)
+      } catch (error) {
+        // Rotation can remove an entry after readdir. Other errors (including
+        // sharing violations) must not be reported as a successful cleanup.
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       }
     }
   }
+}
 
-  walk(logsDir, false)
-  return { totalBytes, fileCount, crashCount }
+export function getLogsStorageStats(logsDir: string): LogsStorageStats {
+  const stats = { totalBytes: 0, fileCount: 0, crashCount: 0 }
+  try {
+    visitLogFiles(logsDir, (_file, size, crash) => {
+      stats.totalBytes += size
+      stats.fileCount += 1
+      if (crash) stats.crashCount += 1
+    })
+  } catch {
+    // Inaccessible logs should not prevent the user from changing preferences.
+  }
+  return stats
 }
 
 export function clearLogFiles(logsDir: string): ClearLogsResult {
-  if (!existsSync(logsDir)) {
-    return { ok: true, freedBytes: 0, removedFiles: 0 }
-  }
   let freedBytes = 0
   let removedFiles = 0
-
-  const removeInDir = (dir: string): void => {
-    let entries: string[]
-    try {
-      entries = readdirSync(dir)
-    } catch {
-      return
-    }
-    for (const name of entries) {
-      if (name === '.active-session.json') continue
-      const full = join(dir, name)
-      try {
-        const st = statSync(full)
-        if (st.isDirectory()) {
-          removeInDir(full)
-        } else if (st.isFile()) {
-          const size = st.size
-          unlinkSync(full)
-          freedBytes += size
-          removedFiles += 1
-        }
-      } catch {
-        /* file may be locked on Windows; skip */
-      }
-    }
-  }
-
   try {
-    removeInDir(logsDir)
+    visitLogFiles(logsDir, (file, size) => {
+      unlinkSync(file)
+      freedBytes += size
+      removedFiles += 1
+    })
     return { ok: true, freedBytes, removedFiles }
-  } catch (err) {
-    return {
-      ok: false,
-      reason: 'clear_failed',
-      message: err instanceof Error ? err.message : String(err),
-    }
+  } catch {
+    return { ok: false, reason: 'clear_failed', message: '部分日志无法删除，请稍后重试。' }
   }
 }
 
-function readTailUtf8(filePath: string, maxBytes = MAX_LOG_FILE_EXPORT_BYTES): {
+function readTailUtf8(
+  filePath: string,
+  maxBytes = MAX_LOG_FILE_EXPORT_BYTES,
+): {
   text: string
   truncated: boolean
   originalBytes: number
 } {
-  const st = statSync(filePath)
+  const st = lstatSync(filePath)
+  if (!st.isFile()) throw new Error('Not a regular log file')
   const originalBytes = st.size
   if (originalBytes <= maxBytes) {
     return {
@@ -147,9 +131,7 @@ function readTailUtf8(filePath: string, maxBytes = MAX_LOG_FILE_EXPORT_BYTES): {
     const bytesRead = readSync(fd, buf, 0, maxBytes, start)
     let text = buf.subarray(0, bytesRead).toString('utf-8')
     const firstNewline = text.indexOf('\n')
-    if (firstNewline !== -1) {
-      text = text.slice(firstNewline + 1)
-    }
+    text = firstNewline === -1 ? '' : text.slice(firstNewline + 1)
     return { text, truncated: true, originalBytes }
   } finally {
     closeSync(fd)
@@ -196,7 +178,13 @@ export interface TaskMetricsSummary {
     cameras: Record<string, number>
     stagesMs: Record<
       string,
-      { count: number; p50: number | null; p95: number | null; max: number | null; avg: number | null }
+      {
+        count: number
+        p50: number | null
+        p95: number | null
+        max: number | null
+        avg: number | null
+      }
     >
   }
   recentAnalysisRuns: Array<Record<string, unknown>>
@@ -393,7 +381,12 @@ function buildHumanSummaryText(params: {
       )
     }
     for (const disk of profile.disks) {
-      const label = disk.role === 'app_install' ? '程序所在盘' : disk.role === 'user_data' ? '数据缓存盘' : '图库盘'
+      const label =
+        disk.role === 'app_install'
+          ? '程序所在盘'
+          : disk.role === 'user_data'
+            ? '数据缓存盘'
+            : '图库盘'
       lines.push(
         `${label}: ${disk.mountPoint ?? '未知'} [${disk.filesystem ?? '?'} / ${disk.mediaType}${
           disk.busProtocol ? ` / ${disk.busProtocol}` : ''
@@ -452,7 +445,9 @@ function buildHumanSummaryText(params: {
     lines.push(`  - ${f}`)
   }
   lines.push('')
-  lines.push('隐私声明：本日志包已对照片文件名进行哈希匿名，已清除本地路径、令牌及地图密钥，不含照片原图。')
+  lines.push(
+    '隐私声明：本日志包已对照片文件名进行哈希匿名，已清除本地路径、令牌及地图密钥，不含照片原图。',
+  )
   return `${lines.join('\n')}\n`
 }
 
@@ -487,8 +482,8 @@ export function buildAndWriteDiagnosticsZip(params: ExportBundleParams): {
     diskPath: string,
     collectForMetrics = false,
   ): void => {
-    if (!existsSync(diskPath)) return
     try {
+      if (!lstatSync(params.logsDir).isDirectory()) return
       const { text, truncated, originalBytes } = readTailUtf8(diskPath)
       const clean = redactText(text, redactorOpts)
       if (collectForMetrics) jsonlTextsForMetrics.push(clean)
@@ -500,17 +495,17 @@ export function buildAndWriteDiagnosticsZip(params: ExportBundleParams): {
   }
 
   // 1. Primary structured logs (current + most recent backup)
-  addRedactedTextFile('logs/client.jsonl', join(params.logsDir, 'client.jsonl'), true)
   addRedactedTextFile('logs/client.jsonl.1', join(params.logsDir, 'client.jsonl.1'), true)
-  addRedactedTextFile('logs/engine.jsonl', join(params.logsDir, 'engine.jsonl'), true)
+  addRedactedTextFile('logs/client.jsonl', join(params.logsDir, 'client.jsonl'), true)
   addRedactedTextFile('logs/engine.jsonl.1', join(params.logsDir, 'engine.jsonl.1'), true)
+  addRedactedTextFile('logs/engine.jsonl', join(params.logsDir, 'engine.jsonl'), true)
 
   // 2. Most recent engine stderr logs
-  if (existsSync(params.logsDir)) {
+  if (existsSync(params.logsDir) && lstatSync(params.logsDir).isDirectory()) {
     try {
       const stderrFiles = readdirSync(params.logsDir)
         .filter((f) => /^engine\.stderr\..+\.log$/.test(f))
-        .map((name) => ({ name, mtimeMs: statSync(join(params.logsDir, name)).mtimeMs }))
+        .map((name) => ({ name, mtimeMs: lstatSync(join(params.logsDir, name)).mtimeMs }))
         .sort((a, b) => b.mtimeMs - a.mtimeMs)
         .slice(0, MAX_STDERR_LOGS_EXPORT)
       for (const item of stderrFiles) {
@@ -523,15 +518,19 @@ export function buildAndWriteDiagnosticsZip(params: ExportBundleParams): {
 
   // 3. Recent client & engine crash dumps
   const crashDir = join(params.logsDir, 'crash')
-  if (existsSync(crashDir)) {
+  if (existsSync(crashDir) && lstatSync(crashDir).isDirectory()) {
     try {
       const allCrash = readdirSync(crashDir)
         .filter((f) => /^(client|engine)-.+\.txt$/.test(f))
-        .map((name) => ({ name, mtimeMs: statSync(join(crashDir, name)).mtimeMs }))
+        .map((name) => ({ name, mtimeMs: lstatSync(join(crashDir, name)).mtimeMs }))
         .sort((a, b) => b.mtimeMs - a.mtimeMs)
 
-      const clientCrashes = allCrash.filter((c) => c.name.startsWith('client-')).slice(0, MAX_CRASH_FILES_PER_KIND)
-      const engineCrashes = allCrash.filter((c) => c.name.startsWith('engine-')).slice(0, MAX_CRASH_FILES_PER_KIND)
+      const clientCrashes = allCrash
+        .filter((c) => c.name.startsWith('client-'))
+        .slice(0, MAX_CRASH_FILES_PER_KIND)
+      const engineCrashes = allCrash
+        .filter((c) => c.name.startsWith('engine-'))
+        .slice(0, MAX_CRASH_FILES_PER_KIND)
       for (const item of [...clientCrashes, ...engineCrashes]) {
         addRedactedTextFile(`crash/${item.name}`, join(crashDir, item.name))
       }
@@ -610,7 +609,8 @@ async function readTailUtf8Async(
   truncated: boolean
   originalBytes: number
 }> {
-  const st = await statAsync(filePath)
+  const st = await lstatAsync(filePath)
+  if (!st.isFile()) throw new Error('Not a regular log file')
   const originalBytes = st.size
   if (originalBytes <= maxBytes) {
     return {
@@ -626,9 +626,7 @@ async function readTailUtf8Async(
     const { bytesRead } = await handle.read(buf, 0, maxBytes, start)
     let text = buf.subarray(0, bytesRead).toString('utf-8')
     const firstNewline = text.indexOf('\n')
-    if (firstNewline !== -1) {
-      text = text.slice(firstNewline + 1)
-    }
+    text = firstNewline === -1 ? '' : text.slice(firstNewline + 1)
     return { text, truncated: true, originalBytes }
   } finally {
     await handle.close()
@@ -662,6 +660,7 @@ export async function buildAndWriteDiagnosticsZipAsync(params: ExportBundleParam
     collectForMetrics = false,
   ): Promise<void> => {
     try {
+      if (!(await lstatAsync(params.logsDir)).isDirectory()) return
       const { text, truncated, originalBytes } = await readTailUtf8Async(diskPath)
       const clean = redactText(text, redactorOpts)
       if (collectForMetrics) jsonlTextsForMetrics.push(clean)
@@ -673,12 +672,13 @@ export async function buildAndWriteDiagnosticsZipAsync(params: ExportBundleParam
     }
   }
 
-  await addRedactedTextFile('logs/client.jsonl', join(params.logsDir, 'client.jsonl'), true)
   await addRedactedTextFile('logs/client.jsonl.1', join(params.logsDir, 'client.jsonl.1'), true)
-  await addRedactedTextFile('logs/engine.jsonl', join(params.logsDir, 'engine.jsonl'), true)
+  await addRedactedTextFile('logs/client.jsonl', join(params.logsDir, 'client.jsonl'), true)
   await addRedactedTextFile('logs/engine.jsonl.1', join(params.logsDir, 'engine.jsonl.1'), true)
+  await addRedactedTextFile('logs/engine.jsonl', join(params.logsDir, 'engine.jsonl'), true)
 
   try {
+    if (!(await lstatAsync(params.logsDir)).isDirectory()) throw new Error('Invalid logs directory')
     const names = (await readdirAsync(params.logsDir)).filter((f) =>
       /^engine\.stderr\..+\.log$/.test(f),
     )
@@ -686,7 +686,7 @@ export async function buildAndWriteDiagnosticsZipAsync(params: ExportBundleParam
       await Promise.all(
         names.map(async (name) => {
           try {
-            const st = await statAsync(join(params.logsDir, name))
+            const st = await lstatAsync(join(params.logsDir, name))
             return { name, mtimeMs: st.mtimeMs }
           } catch {
             return null
@@ -706,12 +706,18 @@ export async function buildAndWriteDiagnosticsZipAsync(params: ExportBundleParam
 
   const crashDir = join(params.logsDir, 'crash')
   try {
+    if (
+      !(await lstatAsync(params.logsDir)).isDirectory() ||
+      !(await lstatAsync(crashDir)).isDirectory()
+    ) {
+      throw new Error('Invalid crash directory')
+    }
     const names = (await readdirAsync(crashDir)).filter((f) => /^(client|engine)-.+\.txt$/.test(f))
     const allCrash = (
       await Promise.all(
         names.map(async (name) => {
           try {
-            const st = await statAsync(join(crashDir, name))
+            const st = await lstatAsync(join(crashDir, name))
             return { name, mtimeMs: st.mtimeMs }
           } catch {
             return null
@@ -721,8 +727,12 @@ export async function buildAndWriteDiagnosticsZipAsync(params: ExportBundleParam
     )
       .filter((x): x is { name: string; mtimeMs: number } => x !== null)
       .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    const clientCrashes = allCrash.filter((c) => c.name.startsWith('client-')).slice(0, MAX_CRASH_FILES_PER_KIND)
-    const engineCrashes = allCrash.filter((c) => c.name.startsWith('engine-')).slice(0, MAX_CRASH_FILES_PER_KIND)
+    const clientCrashes = allCrash
+      .filter((c) => c.name.startsWith('client-'))
+      .slice(0, MAX_CRASH_FILES_PER_KIND)
+    const engineCrashes = allCrash
+      .filter((c) => c.name.startsWith('engine-'))
+      .slice(0, MAX_CRASH_FILES_PER_KIND)
     for (const item of [...clientCrashes, ...engineCrashes]) {
       await addRedactedTextFile(`crash/${item.name}`, join(crashDir, item.name))
     }

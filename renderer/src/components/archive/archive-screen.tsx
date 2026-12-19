@@ -243,7 +243,7 @@ function SpeciesPhotosModal({
   t,
 }: {
   onClose: () => void
-  onOpenReview: (photoId: string) => void
+  onOpenReview: (photoId: string, scope: string[]) => void
   photos: PhotoRecord[]
   species: SpeciesRecord
   t: ReturnType<typeof useTranslation>['t']
@@ -284,7 +284,12 @@ function SpeciesPhotosModal({
             {selectedPhoto ? (
               <button
                 className="button-ghost button-compact"
-                onClick={() => onOpenReview(selectedPhoto.id)}
+                onClick={() =>
+                  onOpenReview(
+                    selectedPhoto.id,
+                    photos.map((photo) => photo.id),
+                  )
+                }
                 type="button"
               >
                 {t('archive.photos.openReview')}
@@ -412,7 +417,7 @@ export function ArchiveScreen({
   archiveSpecies: SpeciesRecord[]
   archiveTab: ArchiveTab
   archiveSearchKey: string
-  onOpenReview: (photoId: string) => void
+  onOpenReview: (photoId: string, scope: string[]) => void
   onSelectSpecies: (speciesId: string | null) => void
   onSetArchiveTab: (tab: ArchiveTab) => void
   t: ReturnType<typeof useTranslation>['t']

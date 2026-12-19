@@ -1,7 +1,7 @@
 import React, { type ComponentProps } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import '@/i18n'
 import {
   api,
@@ -17,7 +17,7 @@ import { useUIStore } from '@/stores/ui-store'
 import App from '@/App'
 
 vi.mock('@/hooks/use-backend', () => ({
-  useBackendHealth: () => ({ data: { pipeline: { ready: false } }, isReady: true, isError: false }),
+  useBackendHealth: () => ({ data: { pipeline: { ready: true } }, isReady: true, isError: false }),
 }))
 const { observeSelection } = vi.hoisted(() => ({
   observeSelection: vi.fn<(props: ComponentProps<typeof SelectionScreen>) => void>(),
@@ -153,6 +153,36 @@ const displayedNames = () =>
   displayed()
     ?.flatPhotos.map((item) => item.fileName)
     .toSorted()
+
+it('opens the imported library even when refreshing the folder list takes longer', async () => {
+  const imported = {
+    ...candidateLibrary,
+    id: 'new-folder',
+    display_name: 'New folder',
+    root_path: '/tmp/new-folder',
+  }
+  vi.stubGlobal('plumelens', {
+    openFolder: async () => imported.root_path,
+    engineSseSubscribe: () => () => {},
+  })
+  const refresh = Promise.withResolvers<LibrarySummary[]>()
+  vi.spyOn(api, 'importLibrary').mockResolvedValue(imported)
+  vi.spyOn(api, 'querySelection').mockImplementation(
+    async (library_id, query, _signal, revision) => ({
+      ...result(revision!, query),
+      library_id,
+    }),
+  )
+  const { detailReads } = mountWithDetail(detail('old'), 'start')
+  vi.mocked(api.listLibraries).mockReturnValue(refresh.promise)
+  detailReads.mockResolvedValue({ ...detail('new'), library: imported })
+  fireEvent.click(await screen.findByRole('button', { name: '选择照片文件夹' }))
+  await waitFor(() => expect(api.listLibraries).toHaveBeenCalled())
+  await act(async () => refresh.resolve([imported, candidateLibrary]))
+  await waitFor(() => expect(displayed()?.folders).toHaveLength(2))
+  expect(displayed()?.activeFolder?.id).toBe(imported.id)
+  await waitFor(() => expect(displayedNames()).toEqual(['new-other.jpg', 'new-shared.jpg']))
+})
 
 it('opens the selection screen from a recent folder before its query settles', async () => {
   const pending = Promise.withResolvers<SelectionQueryResult>()
@@ -372,5 +402,147 @@ it.each([false, 3] as const)(
     expect(settledDetails).toBeLessThanOrEqual(2)
     view.unmount()
     client.clear()
+  },
+)
+
+async function mountSpeciesReview(boxless = false) {
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  )
+  for (const method of ['showModal', 'close'] as const) {
+    const original = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, method)
+    Object.defineProperty(HTMLDialogElement.prototype, method, {
+      configurable: true,
+      value(this: HTMLDialogElement) {
+        this.open = method === 'showModal'
+      },
+    })
+    onTestFinished(() => {
+      if (original) Object.defineProperty(HTMLDialogElement.prototype, method, original)
+      else Reflect.deleteProperty(HTMLDialogElement.prototype, method)
+    })
+  }
+  const snapshot = detail('a')
+  const row = snapshot.photos[0]
+  row.input_revision = 1
+  row.review_revision = 'initial'
+  row.bird_count = 2
+  row.detections = [0, 1].map((index) => ({
+    index,
+    is_best: index === 0,
+    bbox: boxless
+      ? { x1: 0, y1: 0, x2: 0, y2: 0, confidence: 0 }
+      : { x1: 200 * index, y1: 10, x2: 200 * index + 100, y2: 110, confidence: 1 },
+    pose: null,
+    quality: null,
+    species: '白鹭',
+    species_latin: 'Egretta garzetta',
+    manual_species: true,
+  }))
+  row.best_detection = row.detections[0]
+  vi.spyOn(api, 'querySelection').mockImplementation(async (_, query, _signal, revision) =>
+    result(revision!, query),
+  )
+  vi.spyOn(api, 'photoReview').mockResolvedValue({ library_id: candidateLibrary.id, photo: row })
+  const first = Promise.withResolvers<never>()
+  const save = vi
+    .spyOn(api, 'setSpeciesOverride')
+    .mockReturnValueOnce(first.promise)
+    .mockImplementation(async (photo_id, bird_index) => ({
+      photo_id,
+      bird_index,
+      canonical_sci: null,
+      canonical_zh: null,
+      canonical_en: null,
+    }))
+  const { client, detailReads } = mountWithDetail(snapshot)
+  await waitFor(() => expect(displayedNames()).toHaveLength(2))
+  act(() => displayed()!.onOpenReview(row.id))
+  fireEvent.click(await screen.findByRole('button', { name: /Egretta garzetta/ }))
+  const clear = () => fireEvent.click(screen.getByRole('button', { name: '清除人工鸟种' }))
+  return { first, save, clear, snapshot, client, detailReads }
+}
+
+it.each([false, true])(
+  'keeps a species failure after switching birds (another save queued=%s)',
+  async (queued) => {
+    const { first, save, clear } = await mountSpeciesReview()
+    clear()
+    await waitFor(() => expect(save).toHaveBeenCalledOnce())
+    expect(save.mock.calls[0][5]).toEqual([
+      { x1: 0, y1: 10, x2: 100, y2: 110 },
+      { x1: 200, y1: 10, x2: 300, y2: 110 },
+    ])
+    fireEvent.click(screen.getByRole('button', { name: '鸟 2' }))
+    if (queued) clear()
+    await act(async () => first.reject(new ApiError(500, 'save failed')))
+    if (!queued) {
+      expect(await screen.findByRole('alert')).toHaveTextContent('鸟 1')
+      clear()
+    }
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('a-shared.jpg')
+    expect(alert).toHaveTextContent('鸟 1')
+    expect(alert).toHaveTextContent('保存失败')
+    expect(screen.queryByText('已保存')).toBeNull()
+
+    save.mockRejectedValueOnce(new ApiError(500, 'second bird failed'))
+    clear()
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(3))
+    fireEvent.click(screen.getByRole('button', { name: '鸟 1' }))
+    clear()
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('鸟 2'))
+    expect(save.mock.calls.map((call) => call[1])).toEqual([0, 1, 1, 0])
+    fireEvent.click(screen.getByRole('alert').querySelector('button')!)
+    expect(screen.queryByRole('alert')).toBeNull()
+  },
+)
+
+it('acknowledges a successful boxless retry only on the original bird', async () => {
+  const { first, save, clear } = await mountSpeciesReview(true)
+  clear()
+  await waitFor(() => expect(save).toHaveBeenCalledOnce())
+  await act(async () => first.reject(new ApiError(500, 'save failed')))
+  expect(await screen.findByRole('alert')).toHaveTextContent('鸟 1')
+  fireEvent.click(screen.getByRole('button', { name: '鸟 2' }))
+  clear()
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+  expect(screen.getByRole('alert')).toHaveTextContent('鸟 1')
+  fireEvent.click(screen.getByRole('button', { name: '鸟 1' }))
+  clear()
+  expect(await screen.findByText('已保存')).toBeVisible()
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(save.mock.calls.map((call) => call[1])).toEqual([0, 1, 0])
+})
+
+it.each(['review_revision', 'input_revision'] as const)(
+  'preserves a boxless error when the same index is cleared after %s changes',
+  async (changed) => {
+    const { first, save, clear, snapshot, detailReads, client } = await mountSpeciesReview(true)
+    clear()
+    await waitFor(() => expect(save).toHaveBeenCalledOnce())
+    await act(async () => first.reject(new ApiError(500, 'save failed')))
+    expect(await screen.findByRole('alert')).toHaveTextContent('鸟 1')
+    const updated = structuredClone(snapshot)
+    updated.projection_revision = 'b'
+    const row = updated.photos[0]
+    if (changed === 'input_revision') row.input_revision = 2
+    else row.review_revision = 'reanalysis'
+    detailReads.mockResolvedValue(updated)
+    vi.mocked(api.photoReview).mockResolvedValue({ library_id: candidateLibrary.id, photo: row })
+    act(() => {
+      client.setQueryData(['library', candidateLibrary.id], updated)
+    })
+    await waitFor(() => expect(api.photoReview).toHaveBeenCalledTimes(2))
+    fireEvent.click(await screen.findByRole('button', { name: '清除人工鸟种' }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+    expect(screen.getByRole('alert')).toHaveTextContent('鸟 1')
+    expect(screen.queryByText('已保存')).toBeNull()
   },
 )

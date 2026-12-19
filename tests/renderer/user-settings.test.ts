@@ -27,7 +27,11 @@ vi.mock('electron', () => ({
   safeStorage: safeStorageMock,
 }))
 
-import { mergeUserSettings, readUserSettings, writeUserSettings } from '../../electron/user-settings'
+import {
+  mergeUserSettings,
+  readUserSettings,
+  writeUserSettings,
+} from '../../electron/user-settings'
 
 beforeEach(() => {
   mockState.userDataDir = mkdtempSync(join(tmpdir(), 'plumelens-settings-test-'))
@@ -39,6 +43,49 @@ afterEach(() => {
 })
 
 describe('user-settings async safeStorage (Electron 45+)', () => {
+  it('serializes concurrent updates and recovers after a rejected write', async () => {
+    const first = mergeUserSettings({ amapKey: 'first-value' })
+    const invalid = mergeUserSettings({ baiduAk: 10 })
+    const second = mergeUserSettings({ tencentKey: 'second-value' })
+    await expect(invalid).rejects.toThrow(TypeError)
+    await Promise.all([first, second])
+    expect(await readUserSettings()).toEqual({ amapKey: 'first-value', tencentKey: 'second-value' })
+  })
+
+  it('does not replace unreadable settings when merging another field', async () => {
+    const path = join(mockState.userDataDir, 'settings.json')
+    writeFileSync(path, '{"amapKey":')
+    await expect(mergeUserSettings({ tencentKey: 'second-value' })).rejects.toThrow()
+    expect(readFileSync(path, 'utf-8')).toBe('{"amapKey":')
+  })
+
+  it.each([Buffer.from('corrupt').toString('base64'), 'bad!!!base64'])(
+    'reports unreadable ciphertext on strict reads and preserves it during startup migration (case %#)',
+    async (enc) => {
+      const path = join(mockState.userDataDir, 'settings.json')
+      const original = JSON.stringify({ amapKey: 'legacy', tencentKey: { enc } })
+      writeFileSync(path, original)
+      await expect(readUserSettings({ strict: true })).rejects.toThrow(
+        /^Cannot read existing settings$/,
+      )
+      expect(readFileSync(path, 'utf8')).toBe(original)
+      await expect(readUserSettings()).resolves.toEqual({ amapKey: 'legacy' })
+      expect(JSON.parse(readFileSync(path, 'utf8')).tencentKey).toEqual({ enc })
+    },
+  )
+
+  it('surfaces unavailable storage on strict reads and can recover the original key later', async () => {
+    await writeUserSettings({ baiduAk: 'test-key' })
+    safeStorageMock.isAsyncEncryptionAvailable
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(false)
+    await expect(readUserSettings({ strict: true })).rejects.toThrow(
+      /^Cannot read existing settings$/,
+    )
+    await expect(readUserSettings()).resolves.toEqual({})
+    await expect(readUserSettings({ strict: true })).resolves.toEqual({ baiduAk: 'test-key' })
+  })
+
   it('encrypts and decrypts via async safeStorage APIs', async () => {
     await writeUserSettings({ amapKey: 'secret-amap' })
     const raw = JSON.parse(readFileSync(join(mockState.userDataDir, 'settings.json'), 'utf-8'))

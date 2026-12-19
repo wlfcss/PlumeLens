@@ -249,6 +249,8 @@ class PoseDetector:
         Returns:
             PoseInfo(11 keypoints + 5 visibility + 3 posture);若无有效检测返回 None。
         """
+        # Early exits and inference errors skip the flight classifier.
+        self._tls.flight_ms = 0.0
         # Preprocess: letterbox to 640 → CHW → batch
         letterboxed, scale, (pad_top, pad_left) = resize_letterbox(crop_image, self._input_size)
         input_tensor = to_batch(to_chw(letterboxed))
@@ -576,7 +578,6 @@ class PoseDetector:
         kpts: dict[str, tuple[float, float, float]],
     ) -> tuple[str, float, str]:
         """Prefer v2.1 flight classifier; fall back to geometric heuristic."""
-        self._tls.flight_ms = 0.0
         if self._flight_classifier is not None:
             t0 = time.perf_counter()
             try:

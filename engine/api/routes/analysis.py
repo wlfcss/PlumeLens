@@ -118,12 +118,13 @@ async def _ensure_library_source_available(db: Database, library_id: str) -> Non
         raise HTTPException(status_code=404, detail="Library not found")
 
     root_path = str(row["root_path"])
-    exists = await asyncio.to_thread(Path(root_path).exists)
+    exists = await asyncio.to_thread(Path(root_path).is_dir)
     if not exists:
         async with db.transaction() as conn:
             await conn.execute(
-                "UPDATE libraries SET status = 'path_missing' WHERE id = ?",
-                (library_id,),
+                "UPDATE libraries SET status='path_missing' WHERE id=? AND root_path=? "
+                "AND status=?",
+                (library_id, root_path, row["status"]),
             )
         raise HTTPException(
             status_code=409,
@@ -132,8 +133,9 @@ async def _ensure_library_source_available(db: Database, library_id: str) -> Non
     if str(row["status"]) == "path_missing":
         async with db.transaction() as conn:
             await conn.execute(
-                "UPDATE libraries SET status = 'ready' WHERE id = ?",
-                (library_id,),
+                "UPDATE libraries SET status='ready' WHERE id=? AND root_path=? "
+                "AND status='path_missing'",
+                (library_id, root_path),
             )
 
 
@@ -164,6 +166,9 @@ async def start_batch(
     await _ensure_library_source_available(db, body.library_id)
 
     if not body.retry_stage_failures:
+        # Backfill can itself detect an unscanned replacement. Include that
+        # photo in the rescan check before starting a partial batch.
+        await backfill_hashes(db, body.library_id)
         async with (
             db.read_snapshot() as conn,
             conn.execute(
@@ -182,8 +187,6 @@ async def start_batch(
                     "message": "Update the folder before retrying analysis",
                 },
             )
-
-        await backfill_hashes(db, body.library_id)
 
     # Serialize per-library batch startup so concurrent POST /analysis/batch calls
     # cannot race between checking active tasks, clearing terminal rows, and spawning.
@@ -315,11 +318,12 @@ async def cancel(request: Request, library_id: str) -> QueueStats:
 @router.get("/library/{library_id}/stats", response_model=QueueStats)
 async def stats(request: Request, library_id: str) -> QueueStats:
     db = await _db(request)
-    return QueueStats(
-        library_id=library_id,
-        stats=await get_stats(db, library_id),
-        **await get_library_control(db, library_id),
-    )
+    async with db.read_snapshot():
+        return QueueStats(
+            library_id=library_id,
+            stats=await get_stats(db, library_id),
+            **await get_library_control(db, library_id),
+        )
 
 
 @router.get("/library/{library_id}/tasks", response_model=list[TaskRow])
@@ -366,7 +370,9 @@ async def _progress_stream(request: Request, db: Database, library_id: str):
         while True:
             if await request.is_disconnected():
                 break
-            stats_dict = await get_stats(db, library_id)
+            async with db.read_snapshot():
+                stats_dict = await get_stats(db, library_id)
+                control = await get_library_control(db, library_id)
             total = sum(stats_dict.values())
             completed = stats_dict.get("completed", 0)
             pending = stats_dict.get("pending", 0)
@@ -382,7 +388,7 @@ async def _progress_stream(request: Request, db: Database, library_id: str):
                 failed=failed,
                 dead=dead,
                 current_photo_id=None,
-                **await get_library_control(db, library_id),
+                **control,
             )
             payload = event.model_dump_json()
             if payload != last_payload:

@@ -69,7 +69,7 @@ export function useBatchSetDecisions(libraryId: string | null | undefined) {
 /** Set or clear one detected bird's manual species override.
  *
  * `bbox` 是该 detection 当前的原图像素坐标，写入时同步上送 — 后端用它做
- * read-time IoU 匹配，让用户人工标注的归属随鸟稳定。Clear 时 bbox 不传。 */
+ * read-time IoU 匹配。保存和清除均携带复核时的框与输入修订。 */
 export function useSetSpeciesOverride(libraryId: string | null | undefined) {
   const qc = useQueryClient()
   return useMutation({
@@ -77,15 +77,19 @@ export function useSetSpeciesOverride(libraryId: string | null | undefined) {
     mutationFn: ({
       birdIndex,
       bbox,
+      inputRevision,
+      reviewedBoxes,
       photoId,
       species,
     }: {
       birdIndex: number
       bbox?: SpeciesOverrideBBox | null
+      inputRevision?: number
+      reviewedBoxes?: SpeciesOverrideBBox[]
       photoId: string
       species: SpeciesOverrideValue | null
       libraryId?: string
-    }) => api.setSpeciesOverride(photoId, birdIndex, species, bbox),
+    }) => api.setSpeciesOverride(photoId, birdIndex, species, bbox, inputRevision, reviewedBoxes),
     onSuccess: (_, variables) => {
       invalidateLibraryQueries(qc, variables.libraryId ?? libraryId, false)
     },

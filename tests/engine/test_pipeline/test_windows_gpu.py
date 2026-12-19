@@ -2,6 +2,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import onnxruntime as ort
 import pytest
 from engine.pipeline import windows_gpu
 
@@ -15,7 +16,7 @@ def test_missing_cache_does_not_load_optional_windows_component(tmp_path, monkey
     assert not windows_gpu.verified_model(str(tmp_path / "detector.onnx"))
 
 
-@pytest.mark.parametrize("change", [None, "model", "cache", "device"])
+@pytest.mark.parametrize("change", [None, "model", "cache", "device", "runtime", "no-runtime"])
 def test_cache_requires_matching_model_hardware_and_bytes(tmp_path, monkeypatch, change):
     monkeypatch.setattr(windows_gpu.sys, "platform", "win32")
     monkeypatch.setattr(windows_gpu, "cache_root", lambda: tmp_path)
@@ -28,6 +29,7 @@ def test_cache_requires_matching_model_hardware_and_bytes(tmp_path, monkeypatch,
     model.write_bytes(b"model")
     cache.write_bytes(b"cache")
     marker = {
+        "onnxruntime": ort.__version__,
         "device": windows_gpu.device_identity(device),
         "models": {
             model.name: {
@@ -42,6 +44,10 @@ def test_cache_requires_matching_model_hardware_and_bytes(tmp_path, monkeypatch,
             }
         },
     }
+    if change == "runtime":
+        marker["onnxruntime"] = "older-version"
+    elif change == "no-runtime":
+        marker.pop("onnxruntime")
     (tmp_path / "verified.json").write_text(json.dumps(marker), encoding="utf-8")
     if change == "model":
         model.write_bytes(b"other")
@@ -53,8 +59,6 @@ def test_cache_requires_matching_model_hardware_and_bytes(tmp_path, monkeypatch,
 
 
 def test_setup_can_create_session_before_a_verification_marker_exists(tmp_path, monkeypatch):
-    import onnxruntime as ort
-
     monkeypatch.setattr(windows_gpu, "cache_root", lambda: tmp_path)
     monkeypatch.setattr(windows_gpu, "registered_device", lambda: pytest.fail("No marker yet"))
     constructor = MagicMock()

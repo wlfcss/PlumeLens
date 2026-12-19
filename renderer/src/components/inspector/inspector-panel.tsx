@@ -636,9 +636,7 @@ function ShootingAchievementCard({
         data-protection-group={rarity?.group}
         data-rarity-tier={rarity?.tier}
         data-species-key={item.key}
-        data-testid={
-          tone === 'new' ? 'shooting-new-species-card' : 'shooting-record-species-card'
-        }
+        data-testid={tone === 'new' ? 'shooting-new-species-card' : 'shooting-record-species-card'}
       >
         <button
           aria-label={
@@ -681,10 +679,7 @@ function ShootingAchievementCard({
               <strong>{item.name}</strong>
               {rarity ? (
                 <span
-                  className={cn(
-                    'shooting-rarity-badge',
-                    `shooting-rarity-badge--${rarity.tier}`,
-                  )}
+                  className={cn('shooting-rarity-badge', `shooting-rarity-badge--${rarity.tier}`)}
                   data-testid="shooting-rarity-badge"
                 >
                   {t(speciesRarityBadgeKey(rarity.group))}
@@ -1044,6 +1039,15 @@ export function InspectorPanel({
               />
             </div>
             <InspectorHero photo={photo} t={t} />
+            {photo.decision ? (
+              <button
+                className="text-button"
+                onClick={() => onSetDecision(photo.id, null)}
+                type="button"
+              >
+                {t('selection.actions.clearDecision')}
+              </button>
+            ) : null}
             <InspectorSpeciesSection bestDetection={bestDetection} photo={photo} t={t} />
             <InspectorSubjectSection bestDetection={bestDetection} photo={photo} t={t} />
             <ExternalEditorActions photo={photo} sourceMissing={sourceMissing} t={t} />

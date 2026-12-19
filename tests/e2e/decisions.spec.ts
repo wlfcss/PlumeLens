@@ -1099,6 +1099,13 @@ test.describe('Photo stack interactions (mock backend)', () => {
 
     const stackGroup = page.locator('.photo-group').first()
     const expand = page.getByRole('button', { name: '展开 2 张连拍' }).first()
+    // A moving tile can make Playwright align the button under the compact header.
+    // Wait for the tile transform and button width, excluding looping thumbnail effects.
+    const waitForStackMotion = () =>
+      stackGroup.locator('.photo-tile, .photo-stack-action').evaluateAll(async (elements) => {
+        const animations = elements.flatMap((element) => element.getAnimations())
+        await Promise.all(animations.map((animation) => animation.finished))
+      })
     await expect(expand).toBeVisible()
     await expect(stackGroup.locator('.photo-tile')).toHaveCount(2)
     await expect(page.getByRole('button', { name: '展开 1 张连拍' })).toHaveCount(0)
@@ -1108,6 +1115,7 @@ test.describe('Photo stack interactions (mock backend)', () => {
     ).toHaveCount(0)
     await expect(expand.locator('.photo-stack-action__hint')).toHaveCSS('opacity', '0')
 
+    await waitForStackMotion()
     await expand.hover()
     await expect(expand.locator('.photo-stack-action__hint')).toHaveCSS('opacity', '1')
     await expand.click()
@@ -1120,6 +1128,7 @@ test.describe('Photo stack interactions (mock backend)', () => {
     await page.mouse.move(10, 10)
     await expect(collapse.locator('.photo-stack-action__hint')).toHaveCSS('opacity', '0')
 
+    await waitForStackMotion()
     await collapse.hover()
     await expect(collapse.locator('.photo-stack-action__hint')).toHaveCSS('opacity', '1')
     await collapse.click()
@@ -1632,6 +1641,41 @@ test.describe('Photo decision flow (mock backend)', () => {
     await expect(page.getByText(/当前工作集|文件夹导航/).first()).toBeVisible()
   })
 
+  test('settings retain edits during a slow read and only submit explicitly changed fields', async ({
+    page,
+  }) => {
+    await page.evaluate(() => {
+      const bridge = (window as unknown as { plumelens: Record<string, unknown> }).plumelens
+      const stored = { amapKey: 'initial', baiduAk: 'unchanged' }
+      const writes: Record<string, string>[] = []
+      const pending = new Promise((resolve) => {
+        window.addEventListener('finish-settings-read', () => resolve(stored), { once: true })
+      })
+      bridge.getUserSettings = () => pending
+      bridge.saveUserSettings = async (changes: Record<string, string>) => {
+        writes.push(changes)
+        Object.assign(stored, changes)
+        return { ok: true, settings: stored }
+      }
+      Object.assign(window, { __settingsWrites: writes })
+    })
+    await page.getByLabel('设置').click()
+    const fields = page.locator('.settings-section--geocoding input')
+    await fields.nth(0).fill('updated')
+    await page.evaluate(() => window.dispatchEvent(new Event('finish-settings-read')))
+    await expect(fields.nth(1)).toHaveValue('unchanged')
+    await expect(fields.nth(0)).toHaveValue('updated')
+    const save = page.getByRole('button', { name: '保存', exact: true })
+    await save.click()
+    await expect(page.locator('.settings-panel__saved')).toBeVisible()
+    await fields.nth(1).clear()
+    await save.click()
+    const writes = await page.evaluate(
+      () => (window as unknown as { __settingsWrites: unknown[] }).__settingsWrites,
+    )
+    expect(writes).toEqual([{ amapKey: 'updated' }, { baiduAk: '' }])
+  })
+
   test('settings panel shows ownership, updates, model versions, and confirms history clear', async ({
     page,
   }) => {
@@ -1848,10 +1892,7 @@ test.describe('Photo decision flow (mock backend)', () => {
   })
 
   test('export running collapses and does not block space review shortcut', async ({ page }) => {
-    let releaseExport: (() => void) | null = null
-    const exportRelease = new Promise<void>((resolve) => {
-      releaseExport = resolve
-    })
+    const { promise: exportRelease, resolve: releaseExport } = Promise.withResolvers<void>()
 
     // 任务化后 POST 立刻返回,"导出中"状态由 SSE 决定 —— 所以这里挂住进度流
     // (以及快照兜底),让 UI 停在 running。
@@ -1886,7 +1927,7 @@ test.describe('Photo decision flow (mock backend)', () => {
     await expect(page.locator('.review-panel')).toBeVisible()
     await expect(page.locator('.review-heading h2')).toContainText('IMG_0001.JPG')
 
-    releaseExport?.()
+    releaseExport()
     await expect(page.getByText('导出完成')).toBeVisible()
   })
 
@@ -2350,9 +2391,20 @@ test.describe('Archive species panel (local wiki data)', () => {
 
   test('archive map renders ECharts geo data', async ({ page }) => {
     await page.getByRole('button', { name: '羽迹', exact: true }).click()
+    await page.getByRole('searchbox').fill('Alcedo atthis')
     await page.getByRole('button', { name: '地理分布', exact: true }).click()
     await expect(page.locator('.china-map-card')).toBeVisible()
     await expect(page.locator('.archive-geo__chart canvas')).toBeVisible()
     await expect(page.getByText('1 个省份有照片')).toBeVisible()
+    const rank = page.locator('.archive-geo__rank-item')
+    await rank.filter({ hasText: '上海市' }).click()
+    await expect(page.locator('.archive-geo__crumb')).toHaveCount(2)
+    await rank.filter({ hasText: '上海市' }).click()
+    await rank.filter({ hasText: '测试湿地' }).click()
+    await page.locator('.archive-geo__spot-thumb').click()
+    await expect(page.locator('.review-heading h2')).toHaveText('IMG_0001.JPG')
+    await expect(page.locator('.review-filmstrip__item')).toHaveCount(1)
+    await page.keyboard.press('ArrowRight')
+    await expect(page.locator('.review-heading h2')).toHaveText('IMG_0001.JPG')
   })
 })

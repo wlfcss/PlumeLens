@@ -346,6 +346,19 @@ def crop_bbox(
     Returns:
         Cropped image region [crop_H, crop_W, 3].
     """
+    crop, _ = crop_bbox_with_origin(image, x1, y1, x2, y2, expand_ratio)
+    return crop
+
+
+def crop_bbox_with_origin(
+    image: NDArray[np.float32] | NDArray[np.uint8],
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    expand_ratio: float = 1.0,
+) -> tuple[NDArray[np.float32] | NDArray[np.uint8], tuple[int, int]]:
+    """Return the exact pixel origin used by the expanded, clipped crop."""
     h, w = image.shape[:2]
 
     if expand_ratio != 1.0:
@@ -368,9 +381,9 @@ def crop_bbox(
 
     if ix2 <= ix1 or iy2 <= iy1:
         # Degenerate box, return 1x1 pixel
-        return image[0:1, 0:1, :]
+        return image[0:1, 0:1, :].copy(), (0, 0)
 
-    return image[iy1:iy2, ix1:ix2, :].copy()
+    return image[iy1:iy2, ix1:ix2, :].copy(), (ix1, iy1)
 
 
 def to_chw(image: NDArray[np.float32]) -> NDArray[np.float32]:

@@ -49,6 +49,12 @@ class SpeciesOverrideBBox(BaseModel):
 class SpeciesOverrideUpdate(BaseModel):
     """Body for setting or clearing one detected bird's manual species."""
 
+    reviewed_boxes: list[SpeciesOverrideBBox] | None = Field(
+        default=None, description="All reviewed detection boxes in index order"
+    )
+    input_revision: int | None = Field(
+        default=None, ge=0, description="Input revision displayed when the bird was reviewed"
+    )
     canonical_sci: str | None = Field(
         ...,
         description="Canonical scientific name, or null to clear manual species override",

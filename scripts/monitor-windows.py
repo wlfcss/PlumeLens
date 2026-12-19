@@ -187,6 +187,8 @@ def main() -> None:
                 )
             }
             args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        if not samples:
+            raise RuntimeError("The resource monitor captured no samples")
         print(json.dumps(report["summary"], indent=2))
     finally:
         pdh.PdhCloseQuery(query)

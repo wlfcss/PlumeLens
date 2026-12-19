@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ def _numeric_metrics(data: dict[str, Any]) -> dict[str, float]:
         return {}
     metrics: dict[str, float] = {}
     for key, value in raw.items():
-        if isinstance(value, int | float):
+        if type(value) in (int, float) and math.isfinite(value):
             metrics[key] = float(value)
     return metrics
 
@@ -41,7 +42,11 @@ def compare(base: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
         key: {
             "base": base_metrics.get(key),
             "candidate": candidate_metrics.get(key),
-            "delta": candidate_metrics.get(key, 0.0) - base_metrics.get(key, 0.0),
+            "delta": (
+                candidate_metrics[key] - base_metrics[key]
+                if key in candidate_metrics and key in base_metrics
+                else None
+            ),
         }
         for key in keys
     }

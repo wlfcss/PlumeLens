@@ -20,6 +20,7 @@ from engine.pipeline.models import (
     SpeciesCandidate,
 )
 from PIL import Image
+from pydantic import ValidationError
 
 
 def _make_pose(
@@ -60,6 +61,91 @@ def test_select_best_detection_empty_and_single() -> None:
     bird = _make_detection(QualityGrade.REJECT, 0.2)
     assert _select_best_detection(()) is None
     assert _select_best_detection((bird,)) is bird
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("clipiqa_weight", "NaN"),
+        ("hyperiqa_weight", "Infinity"),
+        ("crop_expand_ratio", "0"),
+        ("iqa_expand_ratio", "-1"),
+        ("iqa_max_aspect_ratio", "0"),
+    ],
+)
+def test_invalid_inference_parameters_fail_before_grading(monkeypatch, field, value):
+    monkeypatch.setenv(f"PLUMELENS_{field.upper()}", value)
+    with pytest.raises(ValidationError, match=field):
+        Settings()
+
+
+def test_inflight_analysis_uses_species_snapshot_after_close(tmp_path: Path) -> None:
+    pm = PipelineManager(Settings(data_dir=tmp_path))
+    pm._detector = MagicMock()
+    classifier = pm._species = MagicMock()
+    classifier.classify.return_value = []
+
+    def detect(*args, **kwargs):
+        pm.close()
+        return [BoundingBox(x1=10, y1=10, x2=80, y2=80, confidence=0.9)]
+
+    pm._detector.detect.side_effect = detect
+    result = pm._analyze_sync(_save_image(tmp_path), "p-close")
+    assert not pm.is_ready and not pm.species_available
+    assert result.stage_outcomes["species"].reason == "species_rejected"
+    classifier.classify.assert_called_once()
+
+
+def test_lazy_fallback_does_not_repopulate_closed_pipeline(tmp_path, monkeypatch):
+    pm = PipelineManager(Settings(data_dir=tmp_path))
+    pm._detector_cpu_fallback_path = tmp_path / "model.onnx"
+    pm._detector_cpu_fallback_path.touch()
+
+    def create_session(*args, **kwargs):
+        pm.close()
+        return MagicMock()
+
+    monkeypatch.setattr(manager, "create_session", create_session)
+    assert pm._get_or_load_detector_cpu_fallback() is not None
+    assert pm._detector_cpu_fallback is None
+    assert pm._get_or_load_detector_cpu_fallback() is None
+
+
+@pytest.mark.parametrize(
+    ("ratio", "expected_origin"),
+    [(1.0, (40, 40)), (2.0, (20, 20)), (0.5, (50, 50)), (4.0, (0, 0))],
+)
+def test_pose_origin_matches_actual_crop_after_expansion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ratio: float, expected_origin: tuple[int, int]
+) -> None:
+    image = np.zeros((120, 120, 3), dtype=np.uint8)
+    image[:, :, 0] = np.arange(120)
+    image[:, :, 1] = np.arange(120)[:, None]
+    monkeypatch.setattr(manager, "load_image_u8", lambda _: image)
+    pm = PipelineManager(
+        Settings(data_dir=tmp_path, crop_padding_ratio=0.0, crop_expand_ratio=ratio)
+    )
+    pm._detector = MagicMock()
+    pm._detector.detect.return_value = [BoundingBox(x1=40, y1=40, x2=80, y2=80, confidence=0.9)]
+    pm._pose = MagicMock()
+    pm._pose.detect.return_value = None
+    pm._analyze_sync(tmp_path / "bird.jpg", "p-origin")
+    call = pm._pose.detect.call_args
+    assert call.kwargs["crop_origin"] == tuple(call.args[0][0, 0, :2]) == expected_origin
+
+
+@pytest.mark.parametrize("box", [(40, 40, 80, 80), (10, 10, 12, 12)])
+def test_species_crops_share_read_only_pixels_without_copying_entire_image(tmp_path, box):
+    from engine.pipeline.species import preprocess_for_dinov3
+
+    pm = PipelineManager(Settings(data_dir=tmp_path))
+    image = np.random.default_rng(0).integers(0, 256, size=(120, 120, 3), dtype=np.uint8)
+    crop = pm._prepare_species_crop(image, *box, 120, 120)
+    assert np.shares_memory(crop, image)
+    assert not crop.flags.writeable and image.flags.writeable
+    np.testing.assert_array_equal(
+        preprocess_for_dinov3(crop, 32).numpy(), preprocess_for_dinov3(crop.copy(), 32).numpy()
+    )
 
 
 @pytest.mark.parametrize(

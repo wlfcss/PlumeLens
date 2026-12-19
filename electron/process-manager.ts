@@ -1,10 +1,12 @@
 import { type ChildProcess, spawn } from 'node:child_process'
+import { finished } from 'node:stream/promises'
 import { randomBytes } from 'crypto'
 import { EventEmitter } from 'events'
 import {
   createWriteStream,
   existsSync,
   mkdirSync,
+  lstatSync,
   readdirSync,
   statSync,
   unlinkSync,
@@ -47,6 +49,44 @@ interface StderrLogState {
   stream: WriteStream | null
   bytesWritten: number
   truncated: boolean
+  pending: Record<'stdout' | 'stderr', Buffer | null>
+}
+
+// A native library can split a UTF-8 character, path or key across pipe reads.
+// Buffer each pipe independently and discard oversized lines up to the next LF.
+function readOutputLines(
+  state: StderrLogState,
+  source: 'stdout' | 'stderr',
+  chunk: Buffer,
+  write: (line: string) => void,
+): void {
+  if (!state.stream || state.truncated) return
+  let start = 0
+  while (start < chunk.length) {
+    const end = chunk.indexOf(10, start)
+    const part = chunk.subarray(start, end < 0 ? chunk.length : end + 1)
+    const pending = state.pending[source]
+    if (pending && pending.length + part.length <= 65_536) {
+      const line = pending.length ? Buffer.concat([pending, part]) : part
+      if (end === -1) state.pending[source] = line
+      else write(line.toString('utf8'))
+    } else if (pending) {
+      state.pending[source] = null
+      write('[oversized log line omitted]\n')
+    }
+    if (end === -1) break
+    state.pending[source] = Buffer.alloc(0)
+    start = end + 1
+  }
+}
+
+function closeOutputLog(state: StderrLogState): Promise<void> {
+  const stream = state.stream
+  state.stream = null
+  state.pending = { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }
+  if (!stream) return Promise.resolve()
+  if (!stream.writableEnded && !stream.destroyed) stream.end()
+  return finished(stream, { cleanup: true }).catch(() => undefined)
 }
 
 export class ProcessManager extends EventEmitter {
@@ -54,6 +94,7 @@ export class ProcessManager extends EventEmitter {
   private url: string | null = null
   private restartCount = 0
   private readonly maxRestarts = 3
+  private healthRequest: AbortController | null = null
   private healthInterval: ReturnType<typeof setInterval> | null = null
   private restartTimer: ReturnType<typeof setTimeout> | null = null
   private readyTimer: { proc: ChildProcess; timer: ReturnType<typeof setTimeout> } | null = null
@@ -64,6 +105,7 @@ export class ProcessManager extends EventEmitter {
   private lifecycleGeneration = 0
   private startInFlight: Promise<void> | null = null
   private activeStderr: { proc: ChildProcess; state: StderrLogState } | null = null
+  private readonly outputStreams = new Set<WriteStream>()
   private readonly terminating = new Map<ChildProcess, Promise<void>>()
   // 持久化日志根目录（{userData}/logs），lazy 创建
   private readonly logsDir = join(app.getPath('userData'), 'logs')
@@ -75,9 +117,7 @@ export class ProcessManager extends EventEmitter {
   // 在多 worker 并发场景会 abort,降级 CPU 慢 ~8× 但绝对稳。一旦切到 CPU,
   // 本进程生命周期内不会切回 auto(避免反复重启)。
   private speciesDevice: 'auto' | 'cpu' = 'auto'
-  // ⚠ 必须用永不重置的累积计数:restartCount 在 ready 后会清 0(line ~204),
-  // 用它做 fallback 判定永远 < threshold。totalCrashCount 只在 handleCrash 内 ++,
-  // 不被 ready 重置,真实反映"应用启动以来累计崩了 N 次"。
+  // CPU 降级按本次应用生命周期内的累计崩溃次数判断，独立于连续重启预算。
   private totalCrashCount = 0
   // 累计崩 >= 这个值时切 CPU。设 2 = 第 1 次给 GPU 一次机会(可能偶发),第 2 次明确是
   // 系统性问题(MPS 并发 / 资源耗尽),自动降级避免反复打扰用户。
@@ -125,6 +165,7 @@ export class ProcessManager extends EventEmitter {
         }),
         signal: ctrl.signal,
       })
+      await response.body?.cancel()
       return response.ok
     } catch {
       return false
@@ -146,7 +187,10 @@ export class ProcessManager extends EventEmitter {
         headers: { Authorization: `Bearer ${this.authToken}` },
         signal: ctrl.signal,
       })
-      if (!response.ok) return null
+      if (!response.ok) {
+        await response.body?.cancel()
+        return null
+      }
       const payload = (await response.json()) as unknown
       if (typeof payload === 'object' && payload !== null && !Array.isArray(payload)) {
         return payload as Record<string, unknown>
@@ -182,7 +226,7 @@ export class ProcessManager extends EventEmitter {
   private ensureLogsDir(): boolean {
     try {
       if (!existsSync(this.logsDir)) mkdirSync(this.logsDir, { recursive: true })
-      return true
+      return lstatSync(this.logsDir).isDirectory()
     } catch (err) {
       this.pmLog.warn('cannot_create_logs_dir', undefined, err)
       return false
@@ -218,7 +262,7 @@ export class ProcessManager extends EventEmitter {
         .filter((f) => /^engine\.stderr\.[\dT]+Z\.log$/.test(f))
         .map((f) => ({ name: f, mtime: statSync(join(this.logsDir, f)).mtime.getTime() }))
         .sort((a, b) => b.mtime - a.mtime) // 最新在前
-      for (const old of files.slice(MAX_STARTUP_LOGS)) {
+      for (const old of files.slice(MAX_STARTUP_LOGS - 1)) {
         try {
           unlinkSync(join(this.logsDir, old.name))
         } catch {
@@ -233,38 +277,29 @@ export class ProcessManager extends EventEmitter {
   /**
    * 运行时热切换 engine.stderr.{ts}.log 写入流（用户开关日志或清空日志时调用）。
    */
-  setStderrLoggingEnabled(enabled: boolean, reopen = false): void {
+  async setStderrLoggingEnabled(enabled: boolean): Promise<void> {
     const active = this.activeStderr
     if (!active) return
-    const closeStream = (): void => {
-      const stream = active.state.stream
-      active.state.stream = null
-      if (stream && !stream.writableEnded && !stream.destroyed) {
-        stream.end()
-      }
-    }
-    if (!enabled) {
-      closeStream()
-      return
-    }
-    if (reopen || !active.state.stream) {
-      closeStream()
+    if (!enabled) return closeOutputLog(active.state)
+    if (!active.state.stream) {
       this.pruneOldStderrLogs()
       active.state.bytesWritten = 0
       active.state.truncated = false
-      active.state.stream = this.openStderrLog(true)
+      active.state.stream = this.openStderrLog()
     }
   }
 
   /** 为本次 spawn 新建 engine.stderr.{startup_ts}.log 写入流（仅当用户开启日志时落盘）。 */
-  private openStderrLog(forceEnabled = false): WriteStream | null {
+  private openStderrLog(): WriteStream | null {
     const logger = getClientLogger()
-    if (!forceEnabled && logger && !logger.isEnabled()) return null
+    if (!logger?.isEnabled()) return null
     if (!this.ensureLogsDir()) return null
     const ts = new Date().toISOString().replace(/[-:.]/g, '')
     const path = join(this.logsDir, `engine.stderr.${ts}.log`)
     try {
       const stream = createWriteStream(path, { flags: 'a', encoding: 'utf-8', mode: 0o600 })
+      this.outputStreams.add(stream)
+      stream.once('close', () => this.outputStreams.delete(stream))
       stream.on('error', (err) =>
         this.writeElectronLog('engine_stderr_log_unavailable', 'warn', { message: err.message }),
       )
@@ -299,30 +334,6 @@ export class ProcessManager extends EventEmitter {
     const isDev = !app.isPackaged
 
     const clientLog = getClientLogger()
-    const loggingEnabled = clientLog ? clientLog.isEnabled() : false
-    const logLevel = clientLog ? clientLog.getLevel().toUpperCase() : 'INFO'
-    const deviceId = clientLog?.getDeviceId()
-    const sessionId = clientLog?.getSessionId()
-
-    // 持久化日志：仅在用户开启日志后创建 logs/ 目录并打开 engine.stderr.log（保留最近 10 个）。
-    // 用闭包局部 stderrState 而不是覆盖全局 stream — 防止 restart() 时老 proc exit
-    // 关掉新 proc 的文件流。
-    if (loggingEnabled) {
-      this.pruneOldStderrLogs()
-    }
-    const stderrState: StderrLogState = {
-      stream: loggingEnabled ? this.openStderrLog(true) : null,
-      bytesWritten: 0,
-      truncated: false,
-    }
-    const closeStderrStream = (): void => {
-      const stream = stderrState.stream
-      stderrState.stream = null
-      if (stream && !stream.writableEnded && !stream.destroyed) {
-        stream.end()
-      }
-    }
-
     let command: string
     let args: string[]
     let cwd: string
@@ -337,6 +348,7 @@ export class ProcessManager extends EventEmitter {
             MKL_NUM_THREADS: process.env.MKL_NUM_THREADS ?? '4',
           }
         : {}),
+      PLUMELENS_HOST: '127.0.0.1',
       PLUMELENS_PORT: '0', // kernel 分配空闲端口
       // 让 engine 的数据库/缩略图目录和主进程 plumelens://thumb 协议读的目录一致。
       // 之前 dev 模式 engine 默认写 ~/.plumelens，而 Electron 协议读 userData，
@@ -344,10 +356,6 @@ export class ProcessManager extends EventEmitter {
       PLUMELENS_DATA_DIR: app.getPath('userData'),
       PLUMELENS_API_TOKEN: this.authToken,
       PLUMELENS_PARENT_PID: String(process.pid),
-      PLUMELENS_LOGGING_ENABLED: loggingEnabled ? '1' : '0',
-      PLUMELENS_LOG_LEVEL: logLevel,
-      ...(deviceId ? { PLUMELENS_DEVICE_ID: deviceId } : {}),
-      ...(sessionId ? { PLUMELENS_SESSION_ID: sessionId } : {}),
     }
 
     // Windows has independent native providers. A recovery launch bypasses all of them.
@@ -385,9 +393,34 @@ export class ProcessManager extends EventEmitter {
     }
 
     if (this.stopped || this.process !== null || generation !== this.lifecycleGeneration) {
-      closeStderrStream()
       return
     }
+
+    // Keychain reads can outlive a consent change. Sample stderr logging at spawn.
+    const loggingEnabled = clientLog ? clientLog.isEnabled() : false
+    const logLevel = clientLog ? clientLog.getLevel().toUpperCase() : 'INFO'
+    const deviceId = clientLog?.getDeviceId()
+    const sessionId = clientLog?.getSessionId()
+
+    // 持久化日志：仅在用户开启日志后创建 logs/ 目录并打开 engine.stderr.log（保留最近 10 个）。
+    // 用闭包局部 stderrState 而不是覆盖全局 stream — 防止 restart() 时老 proc exit
+    // 关掉新 proc 的文件流。
+    if (loggingEnabled) {
+      this.pruneOldStderrLogs()
+    }
+    const stderrState: StderrLogState = {
+      stream: loggingEnabled ? this.openStderrLog() : null,
+      bytesWritten: 0,
+      truncated: false,
+      pending: { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) },
+    }
+
+    // Until READY there is no URL to revoke or pause Python's file handler.
+    // Main can stop the stderr stream immediately and syncs file logging on READY.
+    env.PLUMELENS_LOGGING_ENABLED = '0'
+    env.PLUMELENS_LOG_LEVEL = logLevel
+    if (deviceId) env.PLUMELENS_DEVICE_ID = deviceId
+    if (sessionId) env.PLUMELENS_SESSION_ID = sessionId
 
     if (isDev) {
       command = process.env.PLUMELENS_PYTHON || 'uv'
@@ -433,7 +466,7 @@ export class ProcessManager extends EventEmitter {
         windowsHide: true,
       })
     } catch (err) {
-      closeStderrStream()
+      await closeOutputLog(stderrState)
       const message = err instanceof Error ? err.message : String(err)
       this.writeElectronLog('engine_spawn_threw', 'error', { message })
       this.emit('error', `Engine spawn 失败: ${message}`)
@@ -441,10 +474,12 @@ export class ProcessManager extends EventEmitter {
     }
     this.process = proc
     this.activeStderr = { proc, state: stderrState }
-    const writeStderr = (data: string | Buffer): void => {
+    const writeStderr = (line: string): void => {
       const stream = stderrState.stream
       if (!stream || stream.writableEnded || stream.destroyed || stderrState.truncated) return
-      const chunkBytes = typeof data === 'string' ? Buffer.byteLength(data, 'utf-8') : data.length
+      if (!clientLog?.isEnabled()) return
+      const data = clientLog.redactOutput(line)
+      const chunkBytes = Buffer.byteLength(data, 'utf-8')
       if (stderrState.bytesWritten + chunkBytes > MAX_STDERR_LOG_BYTES) {
         stderrState.truncated = true
         stream.write(`\n# === stderr log truncated at ${MAX_STDERR_LOG_BYTES} bytes ===\n`)
@@ -458,7 +493,10 @@ export class ProcessManager extends EventEmitter {
       if (this.activeStderr?.proc === proc) {
         this.activeStderr = null
       }
-      closeStderrStream()
+      for (const pending of Object.values(stderrState.pending)) {
+        if (pending?.length) writeStderr(pending.toString('utf8'))
+      }
+      void closeOutputLog(stderrState)
     })
 
     let stage: EngineStartupStage | 'bootloader' = 'bootloader'
@@ -468,7 +506,6 @@ export class ProcessManager extends EventEmitter {
         if (this.process !== proc || this.url || this.stopped) return
         this.clearReadyTimer(proc)
         this.url = url
-        this.restartCount = 0
         const startupMs = Math.round(performance.now() - spawnStartedAt)
         getClientLogger()?.log({
           level: 'info',
@@ -527,7 +564,7 @@ export class ProcessManager extends EventEmitter {
     scheduleReadyTimeout()
     const clearReadyTimer = (): void => this.clearReadyTimer(proc)
     const handleChunk = (stream: 'stdout' | 'stderr', data: Buffer): void => {
-      writeStderr(data)
+      readOutputLines(stderrState, stream, data, writeStderr)
       if (this.process === proc) protocol.feed(stream, data)
     }
     proc.stdout?.on('data', (data: Buffer) => handleChunk('stdout', data))
@@ -566,11 +603,8 @@ export class ProcessManager extends EventEmitter {
       //    restartTimer 是"等下次启动"的明确标志。
       if (this.restartTimer !== null) return
 
-      // 退出原因分两种：exit code 非 0(Python 异常退出) 或 signal 非 null(SIGABRT/
-      // SIGSEGV/SIGKILL — 比如 PyTorch MPS 并发崩溃就是 code=null signal='SIGABRT')。
-      // 之前只看 code !== null 把 signal 退出全漏掉,导致 native 崩溃完全不触发重启。
-      const abnormal = (code !== null && code !== 0) || signal !== null
-      if (abnormal && wasReady) {
+      // 主动停止和重启已在上面排除。就绪后意外退出（包括 exit 0）都要恢复连接。
+      if (wasReady) {
         if (this.restartCount < this.maxRestarts) {
           // 已就绪后崩溃 → 进入重启,UI 显示 "正在重连"
           this.emit('crashed', {
@@ -581,7 +615,7 @@ export class ProcessManager extends EventEmitter {
           })
         }
         this.handleCrash()
-      } else if (!wasReady) {
+      } else {
         if (this.retryWindowsStartup(stage, allWindowsProvidersCpu, code, signal)) return
         const reason = signal !== null ? `signal=${signal}` : `exit=${code}`
         this.emit('error', `Engine 启动失败 (${stage}, ${reason})`)
@@ -590,7 +624,7 @@ export class ProcessManager extends EventEmitter {
 
     proc.on('error', (err) => {
       clearReadyTimer()
-      closeStderrStream()
+      void closeOutputLog(stderrState)
       this.writeElectronLog(`engine spawn error: ${err.message}`)
       // ENOENT(binary 不存在) / EACCES 之类 — 'error' 触发后 'exit' 不一定到。
       // 必须主动清状态:否则 this.process 还指向僵死引用,下次 start() 跳过 logsDir
@@ -615,6 +649,25 @@ export class ProcessManager extends EventEmitter {
     const stopped = this.killCurrentProcess('app shutdown')
     this.url = null
     await Promise.all([stopped, ...this.terminating.values()])
+    // 'exit' can precede the final pipe reads. Let close handlers flush the
+    // trailing lines, but never block shutdown indefinitely on inherited pipes.
+    if (this.outputStreams.size) {
+      const streams = [...this.outputStreams]
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          Promise.allSettled(streams.map((stream) => finished(stream, { cleanup: true }))),
+          new Promise<void>((resolve) => {
+            timeout = setTimeout(resolve, 1_000)
+          }),
+        ])
+      } finally {
+        clearTimeout(timeout)
+        for (const stream of streams) {
+          if (!stream.closed) stream.destroy()
+        }
+      }
+    }
   }
 
   /** 显式重启 engine — 用户改 settings(key 注入)后调,让新 env var 生效。 */
@@ -671,7 +724,7 @@ export class ProcessManager extends EventEmitter {
     this.terminating.set(proc, pending)
     // Retain unreaped PIDs for the synchronous process-exit fallback.
     proc.once('exit', () => this.terminating.delete(proc))
-    proc.once('error', () => this.terminating.delete(proc))
+    proc.once('close', () => this.terminating.delete(proc))
     return pending
   }
 
@@ -704,9 +757,9 @@ export class ProcessManager extends EventEmitter {
   }
 
   private canRelaunch(): boolean {
-    if (process.platform !== 'win32' || this.getEnginePids().length === 0) return true
+    if (this.getEnginePids().length === 0) return true
     this.writeElectronLog('engine_restart_previous_process_still_running', 'error')
-    this.emit('error', 'Windows 后端进程未退出，无法安全重启。')
+    this.emit('error', '后端进程未退出，无法安全重启。')
     return false
   }
 
@@ -720,7 +773,6 @@ export class ProcessManager extends EventEmitter {
 
     // graceful degrade: 累计崩溃达到 cpuFallbackThreshold 后切 CPU。
     // 0.4.0 已知最常见崩溃源是 PyTorch MPS 多 worker 并发,切 CPU 后绝不再崩。
-    // totalCrashCount 永不重置(restartCount 会在 ready 后清 0,不能用)。
     // 一旦切了就不会切回 — 避免反复重启 / 用户继续看到崩溃。
     this.totalCrashCount++
     if (this.totalCrashCount >= this.cpuFallbackThreshold) this.enableCpuFallback()
@@ -751,6 +803,7 @@ export class ProcessManager extends EventEmitter {
 
   private startHealthCheck(): void {
     let consecutiveFailures = 0
+    let consecutiveSuccesses = 0
     // 重要：阈值提到 6 次 + 单次 timeout 8s。原 3 次会在 species v3 第一次冷启
     // 推理（~1.5s）撞上时误判为崩溃，触发"假性重启"反复 spawn → 内存爆炸。
     // 6 次失败 = 60s 持续无响应，才是真崩溃。
@@ -761,18 +814,23 @@ export class ProcessManager extends EventEmitter {
       const checkedUrl = this.url
       const checkedProcess = this.process
       const ctrl = new AbortController()
+      this.healthRequest = ctrl
       const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS)
       try {
         const response = await fetch(`${checkedUrl}/health`, {
           headers: { Authorization: `Bearer ${this.authToken}` },
           signal: ctrl.signal,
         })
+        await response.body?.cancel()
         if (this.url !== checkedUrl || this.process !== checkedProcess) return
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         if (consecutiveFailures > 0) this.emit('ready', checkedUrl)
         consecutiveFailures = 0
+        // READY 只代表启动成功，连续一分钟健康后再恢复重试预算。
+        if (++consecutiveSuccesses >= 6) this.restartCount = 0
       } catch (e) {
         if (this.url !== checkedUrl || this.process !== checkedProcess) return
+        consecutiveSuccesses = 0
         consecutiveFailures += 1
         this.healthLog.warn('engine_health_failure', {
           consecutiveFailures,
@@ -800,11 +858,14 @@ export class ProcessManager extends EventEmitter {
         }
       } finally {
         clearTimeout(timer)
+        if (this.healthRequest === ctrl) this.healthRequest = null
       }
     }, 10000)
   }
 
   private stopHealthCheck(): void {
+    this.healthRequest?.abort()
+    this.healthRequest = null
     if (this.healthInterval) {
       clearInterval(this.healthInterval)
       this.healthInterval = null

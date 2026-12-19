@@ -25,11 +25,11 @@ JPEG_QUALITY = 85
 
 # 优先挑选 5 张清晰单鸟图作为确定性 E2E 样本（若某张不存在则顺延取目录前 5 张）
 PREFERRED_ARTWORK: tuple[str, ...] = (
-    "Alcedo_atthis.webp",
-    "Ardeola_bacchus.webp",
-    "Egretta_garzetta.webp",
-    "Chlidonias_hybrida.webp",
-    "Pica_serica.webp",
+    "alcedo_atthis.webp",
+    "ardeola_bacchus.webp",
+    "egretta_garzetta.webp",
+    "chlidonias_hybrida.webp",
+    "pica_serica.webp",
 )
 
 
@@ -100,8 +100,9 @@ def fallback_solid_colors() -> None:
 
 def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    for old in list(OUTPUT_DIR.glob("*.JPG")) + list(OUTPUT_DIR.glob("*.jpg")):
-        old.unlink()
+    for old in OUTPUT_DIR.iterdir():
+        if old.suffix.lower() == ".jpg" and old.is_file():
+            old.unlink()
 
     sources = find_source_photos()
     if not sources:

@@ -20,6 +20,7 @@ import type { SpeciesOverrideBBox, SpeciesOverrideValue } from '@/lib/api-client
 import type { PhotoRecord } from '@/lib/workspace-types'
 import { listAllSpecies } from '@/lib/species-wiki'
 import { cn } from '@/lib/utils'
+import { birdBoxKey } from './bird-box'
 
 type SpeciesOption = ReturnType<typeof listAllSpecies>[number]
 
@@ -112,12 +113,15 @@ export function SpeciesOverrideEditor({
 
   if (!detailsReady || !activeBird) return null
 
+  // The API only accepts the legacy zero box when clearing a manual override.
+  const canAssign = Boolean(birdBoxKey(activeBird.bbox))
   const currentName =
     activeBird.speciesName ??
     (activeBird.speciesCandidates[0]?.name || t('selection.photo.unidentified'))
-  const activeSpeciesSource = activeBird.speciesSource ?? photo.speciesSource
+  const activeSpeciesSource =
+    activeBird.speciesSource ?? (activeBird.isBest ? photo.speciesSource : undefined)
   const needsSpeciesReview =
-    activeSpeciesSource === 'model_unconfirmed' && !activeBird.manualSpecies
+    canAssign && activeSpeciesSource === 'model_unconfirmed' && !activeBird.manualSpecies
 
   return (
     <div className={cn('species-editor', expanded && 'species-editor--expanded')}>
@@ -222,6 +226,7 @@ export function SpeciesOverrideEditor({
             <Search className="h-3.5 w-3.5" />
             <input
               aria-label={t('selection.speciesEditor.search')}
+              disabled={!canAssign}
               onChange={(event) => setQuery(event.target.value)}
               onKeyDown={(event) => {
                 if (event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -246,6 +251,7 @@ export function SpeciesOverrideEditor({
                     'species-editor__option',
                     isCurrent && 'species-editor__option--active',
                   )}
+                  disabled={!canAssign}
                   key={`${photo.id}-${activeBird.index}-${option.canonical_sci}`}
                   onClick={() => {
                     onSetSpeciesOverride(

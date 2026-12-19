@@ -12,16 +12,24 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import io
 import json
 import re
+import shutil
+import tempfile
+import unicodedata
 import urllib.parse
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pyarrow.parquet as pq
+from PIL import Image
 
 SOURCE_PARQUET = Path("engine/models/species_wiki.parquet")
+TAXONOMY_PATH = Path("engine/models/species/canonical_extended.parquet")
 SOURCE_JSON = Path("renderer/src/lib/species-wiki.json")
 OUTPUT_DIR = Path("resources/species-artwork")
 MANIFEST_PATH = OUTPUT_DIR / "manifest.json"
@@ -32,6 +40,7 @@ DEFAULT_RETRIES = 4
 USER_AGENT = "PlumeLens/0.7.5 (https://github.com/wlfcss/PlumeLens; packaged species artwork)"
 VALID_EXTENSIONS = (".jpg", ".png", ".webp")
 PRESERVED_ITEM_FIELDS = (
+    "bytes",
     "optimized",
     "commons_title",
     "commons_page_url",
@@ -59,7 +68,8 @@ EXT_BY_MIME = {
 
 
 def species_artwork_key(name: str) -> str:
-    key = re.sub(r"[^a-zA-Z0-9]+", "_", name.strip()).strip("_").lower()
+    normalized = unicodedata.normalize("NFKD", name.strip())
+    key = re.sub(r"[^a-zA-Z0-9]+", "_", normalized).strip("_").lower()
     if not key:
         raise ValueError(f"Invalid species key: {name!r}")
     return key
@@ -105,11 +115,10 @@ def existing_artwork_file(key: str) -> Path | None:
 def load_existing_manifest() -> dict[str, Any]:
     if not MANIFEST_PATH.exists():
         return {}
-    try:
-        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
-    return manifest if isinstance(manifest, dict) else {}
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("items"), list):
+        raise SystemExit(f"Invalid artwork manifest: {MANIFEST_PATH}")
+    return manifest
 
 
 def merge_preserved_manifest_fields(
@@ -131,6 +140,8 @@ def merge_preserved_manifest_fields(
         if existing.get("source_url") != result.get("source_url"):
             continue
         for field in PRESERVED_ITEM_FIELDS:
+            if field in {"bytes", "optimized"} and result.get("status") != "cached":
+                continue
             if field in existing and field not in result:
                 result[field] = existing[field]
 
@@ -141,10 +152,20 @@ async def download_one(
     source: str,
     force: bool,
     retries: int,
+    previous: dict[str, Any] | None = None,
+    *,
+    staging_dir: Path | None = None,
 ) -> dict[str, Any]:
     key = species_artwork_key(sci)
     existing = existing_artwork_file(key)
-    if existing and not force:
+    if (
+        existing
+        and not force
+        and previous
+        and previous.get("file") == existing.name
+        and previous.get("source_url") == source
+        and existing.stat().st_size > 0
+    ):
         return {
             "canonical_sci": sci,
             "key": key,
@@ -165,8 +186,7 @@ async def download_one(
             wait_seconds = float(retry_after) if retry_after and retry_after.isdigit() else 30.0
             wait_seconds = min(wait_seconds * (attempt + 1), 180.0)
             print(
-                f"429 for {sci}; waiting {wait_seconds:.0f}s "
-                f"before retry {attempt + 1}/{retries}",
+                f"429 for {sci}; waiting {wait_seconds:.0f}s before retry {attempt + 1}/{retries}",
                 flush=True,
             )
             await asyncio.sleep(wait_seconds)
@@ -185,14 +205,25 @@ async def download_one(
             f"unsupported content-type: {response.headers.get('content-type', 'unknown')}"
         )
 
-    for stale_ext in VALID_EXTENSIONS:
-        stale = OUTPUT_DIR / f"{key}{stale_ext}"
-        if stale.exists() and stale.suffix != ext:
-            stale.unlink()
-    target = OUTPUT_DIR / f"{key}{ext}"
-    tmp = OUTPUT_DIR / f"{key}{ext}.tmp"
-    tmp.write_bytes(payload)
-    tmp.replace(target)
+    # A failed refresh (including an HTML error page served as HTTP 200)
+    # must not replace a working image or acquire its attribution.
+    with Image.open(io.BytesIO(payload)) as image:
+        if EXT_BY_MIME.get(image.get_format_mimetype()) != ext:
+            raise ValueError("Image format does not match the response")
+        image.load()
+    target = (staging_dir or OUTPUT_DIR) / f"{key}{ext}"
+    tmp = target.with_suffix(f"{ext}.tmp")
+    try:
+        tmp.write_bytes(payload)
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    # Standalone callers expect the image immediately. Batch refreshes retire
+    # other extensions only when publishing the staged images and manifest.
+    if staging_dir is None:
+        for stale_ext in VALID_EXTENSIONS:
+            if stale_ext != ext:
+                target.with_suffix(stale_ext).unlink(missing_ok=True)
     return {
         "canonical_sci": sci,
         "key": key,
@@ -203,10 +234,16 @@ async def download_one(
     }
 
 
-def load_rows(limit: int | None) -> list[tuple[str, str]]:
-    if SOURCE_PARQUET.exists():
-        import pyarrow.parquet as pq
+def load_taxonomy() -> set[str]:
+    names = pq.read_table(TAXONOMY_PATH, columns=["canonical_sci"])["canonical_sci"].to_pylist()
+    if not names or not all(names) or len(names) != len(set(names)):
+        raise SystemExit(f"Invalid or duplicate scientific names: {TAXONOMY_PATH}")
+    return set(names)
 
+
+def load_rows(limit: int | None) -> list[tuple[str, str]]:
+    names = load_taxonomy()
+    if SOURCE_PARQUET.exists():
         raw_index = {
             str(row["canonical_sci"]): row
             for row in pq.read_table(SOURCE_PARQUET).to_pylist()
@@ -218,7 +255,8 @@ def load_rows(limit: int | None) -> list[tuple[str, str]]:
         raise SystemExit(f"Missing {SOURCE_PARQUET} (and legacy {SOURCE_JSON})")
     rows: list[tuple[str, str]] = []
     seen_keys: dict[str, str] = {}
-    for sci, item in sorted(raw_index.items()):
+    for sci in sorted(names):
+        item = raw_index.get(sci, {})
         key = species_artwork_key(sci)
         owner = seen_keys.get(key)
         if owner and owner != sci:
@@ -228,6 +266,10 @@ def load_rows(limit: int | None) -> list[tuple[str, str]]:
         if source:
             rows.append((sci, source))
 
+    if not rows:
+        raise SystemExit("No current species have eligible artwork URLs")
+    if limit is None and len(rows) != len(names):
+        raise SystemExit(f"Missing eligible artwork URLs for {len(names) - len(rows)} species")
     if limit is not None:
         rows = rows[:limit]
     return rows
@@ -238,6 +280,8 @@ async def download_rows(
     delay: float,
     force: bool,
     retries: int,
+    *,
+    staging_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     timeout = httpx.Timeout(30.0, connect=10.0)
     headers = {
@@ -247,11 +291,14 @@ async def download_rows(
 
     results: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
+    previous = {item["canonical_sci"]: item for item in load_existing_manifest().get("items", [])}
     async with httpx.AsyncClient(headers=headers, timeout=timeout) as client:
         for index, (sci, source) in enumerate(rows, start=1):
             requested_remote = False
             try:
-                result = await download_one(client, sci, source, force, retries)
+                result = await download_one(
+                    client, sci, source, force, retries, previous.get(sci), staging_dir=staging_dir
+                )
                 requested_remote = result.get("status") != "cached"
                 results.append(result)
                 if index % 25 == 0 or index == len(rows):
@@ -271,14 +318,89 @@ async def download_rows(
     return results, failures
 
 
-def write_manifest(results: list[dict[str, Any]], failures: list[dict[str, str]]) -> None:
+def archive_retired_artwork(
+    previous: list[dict[str, Any]], current: list[dict[str, Any]], rollback: ExitStack
+) -> None:
+    if OUTPUT_DIR.is_symlink():
+        return
+    names = {item["canonical_sci"] for item in current}
+    referenced = {Path(item["file"]).stem.casefold() for item in current}
+    backup = None
+    for item in previous:
+        sci, filename = item["canonical_sci"], item.get("file")
+        if sci in names or not isinstance(sci, str) or not isinstance(filename, str):
+            continue
+        try:
+            key = species_artwork_key(sci)
+        except ValueError:
+            continue
+        if (
+            item.get("key") != key
+            or key in referenced
+            or filename not in {f"{key}{ext}" for ext in VALID_EXTENSIONS}
+        ):
+            continue
+        path = OUTPUT_DIR / filename
+        if path.is_symlink() or not path.is_file():
+            continue
+        if backup is None:
+            # A fresh sibling directory is outside the electron-builder artwork glob.
+            backup = Path(
+                tempfile.mkdtemp(prefix="retired-species-artwork-", dir=OUTPUT_DIR.parent)
+            )
+            rollback.callback(backup.rmdir)
+            print(f"Backing up retired artwork to {backup}", flush=True)
+        moved = path.rename(backup / filename)
+        rollback.callback(moved.rename, path)
+
+
+def publish_artwork(staged: Path, backup: Path, rollback: ExitStack) -> None:
+    target = OUTPUT_DIR / staged.name
+    for ext in VALID_EXTENSIONS:
+        old = target.with_suffix(ext)
+        if old.is_file() or old.is_symlink():
+            saved = old.rename(backup / old.name)
+            rollback.callback(saved.rename, old)
+    staged.replace(target)
+    rollback.callback(target.unlink, missing_ok=True)
+
+
+def write_manifest(
+    results: list[dict[str, Any]],
+    failures: list[dict[str, str]],
+    *,
+    partial: bool = False,
+    staging_dir: Path | None = None,
+) -> None:
+    staged_files = []
+    if staging_dir is not None:
+        # Check before merging previous entries, which may also say "downloaded".
+        downloaded = {item["file"] for item in results if item.get("status") == "downloaded"}
+        staged_files = sorted(p for p in staging_dir.iterdir() if p.suffix in VALID_EXTENSIONS)
+        if {p.name for p in staged_files} != downloaded:
+            raise SystemExit("Staged artwork differs from the download results")
     existing_manifest = load_existing_manifest()
     merge_preserved_manifest_fields(results, existing_manifest)
+    updated = {item["canonical_sci"] for item in results}
+    previous = existing_manifest.get("items", [])
+    if partial or failures:
+        # Preserve ownership for the next full retry, even for retired species.
+        results.extend(item for item in previous if item["canonical_sci"] not in updated)
+        pending = {
+            item["canonical_sci"]: item
+            for item in existing_manifest.get("failures", [])
+            if item["canonical_sci"] not in updated
+        }
+        pending.update((item["canonical_sci"], item) for item in failures)
+        failures = [pending[name] for name in sorted(pending)]
+    elif updated != load_taxonomy():
+        # The catalog may have changed while downloading.
+        raise SystemExit("Artwork refresh does not cover the current taxonomy")
     results.sort(key=lambda item: item["canonical_sci"])
     manifest = {
         "version": 1,
         "generated_at": datetime.now(UTC).isoformat(),
-        "source_json": str(SOURCE_JSON),
+        "source": (SOURCE_PARQUET if SOURCE_PARQUET.exists() else SOURCE_JSON).as_posix(),
         "count": len(results),
         "failed_count": len(failures),
         "items": results,
@@ -288,10 +410,31 @@ def write_manifest(results: list[dict[str, Any]], failures: list[dict[str, str]]
         for field in PRESERVED_WEBP_MANIFEST_FIELDS:
             if field in existing_manifest:
                 manifest[field] = existing_manifest[field]
-    MANIFEST_PATH.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    if "attribution_count" in manifest:
+        count = sum(item.get("attribution_status") == "resolved" for item in results)
+        manifest["attribution_count"] = count
+        manifest["attribution_missing_count"] = len(results) - count
+    # Keep originals outside the packaged glob. Only delete them on success.
+    backup = Path(tempfile.mkdtemp(prefix="artwork-rollback-", dir=OUTPUT_DIR.parent))
+    with ExitStack() as rollback:
+        rollback.callback(backup.rmdir)
+        tmp = backup / "manifest.json.tmp"
+        rollback.callback(tmp.unlink, missing_ok=True)
+        tmp.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        # Do not expose the old attribution while installing new images.
+        if MANIFEST_PATH.exists():
+            saved = MANIFEST_PATH.rename(backup / MANIFEST_PATH.name)
+            rollback.callback(saved.rename, MANIFEST_PATH)
+        for staged in staged_files:
+            publish_artwork(staged, backup, rollback)
+        if not partial and not failures:
+            archive_retired_artwork(previous, results, rollback)
+        tmp.replace(MANIFEST_PATH)
+        rollback.pop_all()
+    shutil.rmtree(backup)
     print(
         f"Wrote {len(results)} artwork files to {OUTPUT_DIR} "
         f"({len(failures)} failures, manifest: {MANIFEST_PATH})",
@@ -308,12 +451,22 @@ def main() -> None:
     parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
     rows = load_rows(args.limit)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    results, failures = asyncio.run(
-        download_rows(rows=rows, delay=args.delay, force=args.force, retries=args.retries)
-    )
-    write_manifest(results, failures)
+    with tempfile.TemporaryDirectory(prefix="artwork-download-", dir=OUTPUT_DIR.parent) as tmp:
+        staging_dir = Path(tmp)
+        results, failures = asyncio.run(
+            download_rows(
+                rows=rows,
+                delay=args.delay,
+                force=args.force,
+                retries=args.retries,
+                staging_dir=staging_dir,
+            )
+        )
+        write_manifest(results, failures, partial=args.limit is not None, staging_dir=staging_dir)
 
 
 if __name__ == "__main__":

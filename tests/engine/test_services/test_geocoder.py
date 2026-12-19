@@ -98,3 +98,32 @@ async def test_reverse_negative_caches_and_rejects_invalid_coords(
     assert await geocoder.reverse(31.23, 121.47) is None
     assert await geocoder.reverse(31.23, 121.47) is None
     assert calls == 1
+
+
+def test_cache_bucket_uses_the_exact_outbound_rounding() -> None:
+    # Multiplying before rounding gives a different result on half steps.
+    for lat in (31.2345, -31.2345):
+        rounded, _ = _fuzz_for_network(lat, 121)
+        assert geocoder._cache_key(lat, 121, "zh") == geocoder._cache_key(rounded, 121, "zh")
+
+
+async def test_cached_address_does_not_replace_photo_coordinates(monkeypatch) -> None:
+    from engine.api.routes.geocoder import reverse_geocode
+
+    async def lookup(lat, lon, lang):
+        return GeocodeResult(display_name="Test", source="offline", lat=lat, lon=lon)
+
+    monkeypatch.setattr(geocoder, "_CHAIN", (lookup,))
+    await reverse_geocode(31.2001, 121.2001, "zh")
+    second = await reverse_geocode(31.2002, 121.2002, "zh")
+    assert (second.lat, second.lon) == (31.2002, 121.2002)
+
+
+async def test_offline_geocoder_wraps_at_date_line(monkeypatch) -> None:
+    import numpy as np
+
+    data = (np.array([[10, -179.9], [10, 179.3]]), [{"name": "Near"}, {"name": "Far"}])
+    monkeypatch.setattr(geocoder, "_offline_data", data)
+    monkeypatch.setattr(geocoder, "_offline_load_failed", False)
+    result = await geocoder._provider_offline(10, 179.9, "en")
+    assert result and result["display_name"] == "Near"

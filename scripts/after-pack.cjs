@@ -2,14 +2,52 @@
 const fs = require('node:fs')
 const path = require('node:path')
 
+function verifyArtwork(resources, catalog) {
+  const root = path.join(resources, 'species-artwork')
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'))
+  const notice = fs.readFileSync(path.join(root, 'THIRD_PARTY_ATTRIBUTIONS.md'), 'utf8')
+  const attributed = new Set(
+    Array.from(notice.matchAll(/`([a-z0-9_]+\.webp)`/g), (match) => match[1]),
+  )
+  const expected = new Set(Object.keys(catalog))
+  const files = new Set(fs.readdirSync(root).filter((name) => name.endsWith('.webp')))
+  if (!expected.size || manifest.count !== expected.size || manifest.failed_count !== 0) {
+    throw new Error('Incomplete packaged artwork manifest')
+  }
+  for (const item of manifest.items) {
+    // The original download and its optimized WebP can have different sizes.
+    // Older manifests may have no byte count at all.
+    const expectedBytes = item.optimized ? item.optimized.bytes : item.bytes
+    const size = files.delete(item.file) && fs.statSync(path.join(root, item.file)).size
+    if (
+      !expected.delete(item.canonical_sci) ||
+      !size ||
+      (expectedBytes != null && size !== expectedBytes) ||
+      item.attribution_status !== 'resolved' ||
+      !item.license ||
+      !attributed.has(item.file)
+    ) {
+      throw new Error(`Missing or inconsistent packaged artwork: ${item.canonical_sci}`)
+    }
+  }
+  if (expected.size || files.size) throw new Error('Packaged artwork differs from the catalog')
+}
+
+exports.verifyArtwork = verifyArtwork
+
 exports.default = async function (context) {
   const bundle =
     context.electronPlatformName === 'darwin'
       ? path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`, 'Contents')
       : context.appOutDir
+  const resourcesDir = path.join(
+    bundle,
+    context.electronPlatformName === 'darwin' ? 'Resources' : 'resources',
+  )
+  verifyArtwork(resourcesDir, require('../renderer/src/lib/species-catalog.json'))
   require('./collect-dependency-notices.cjs').collectDependencyNotices(
     path.join(__dirname, '..'),
-    path.join(bundle, context.electronPlatformName === 'darwin' ? 'Resources' : 'resources'),
+    resourcesDir,
   )
   if (context.electronPlatformName === 'darwin') {
     return require('./codesign-mac.cjs').default(context)

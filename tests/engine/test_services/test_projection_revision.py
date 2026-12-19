@@ -165,10 +165,9 @@ def test_v11_quality_survives_library_projection_and_archive_detail() -> None:
     ]
     raw_detections = json.loads(row["result_json"])["detections"]
     assert [d["quality"]["sharpness_source"] for d in raw_detections] == ["none", "eye", "head"]
-    archived = [
-        archive._build_detection_detail(i, detection, None, is_best=i == 0)
-        for i, detection in enumerate(raw_detections)
-    ]
+    row["library_id"] = "archive"
+    archived = archive._project_geo_rows_sync([row], [row], {row["id"]}, {})[0].photo.detections
+    assert archived is not None
 
     projected = []
     for summary in (True, False):
@@ -303,7 +302,8 @@ def test_v11_sharpness_source_is_projected_and_compact_streamed_while_legacy_def
         "result_json": json.dumps(legacy_payload),
     }
 
-    archived = archive._photo_from_row(v11_row, [])
+    v11_row["library_id"] = "archive"
+    archived = archive._project_geo_rows_sync([v11_row], [v11_row], {v11_row["id"]}, {})[0].photo
     assert archived.best_detection is not None
     assert archived.best_detection.index == 1
     assert archived.best_detection.sharpness_source == "head"

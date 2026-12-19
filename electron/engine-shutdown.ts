@@ -51,8 +51,13 @@ export function terminateEngine(
       clearTimeout(timer)
       if (forcedTimer) clearTimeout(forcedTimer)
       proc.removeListener('exit', finish)
-      proc.removeListener('error', finish)
+      proc.removeListener('error', checkExit)
       resolve()
+    }
+    // A failed kill can also emit "error". Preserve escalation until actual exit
+    // or the bounded force timeout.
+    const checkExit = () => {
+      if (proc.exitCode !== null || proc.signalCode !== null) finish()
     }
     const signal = (value: NodeJS.Signals) => {
       if (platform === 'win32') {
@@ -72,13 +77,13 @@ export function terminateEngine(
                 try {
                   proc.kill('SIGKILL')
                 } catch {
-                  finish()
+                  checkExit()
                 }
               }
             })
           }
         } catch {
-          finish()
+          checkExit()
         }
         return
       }
@@ -88,7 +93,7 @@ export function terminateEngine(
         try {
           proc.kill(value)
         } catch {
-          finish()
+          checkExit()
         }
       }
     }
@@ -103,7 +108,7 @@ export function terminateEngine(
       signal('SIGKILL')
     }, graceMs)
     proc.once('exit', finish)
-    proc.once('error', finish)
+    proc.on('error', checkExit)
     signal('SIGTERM')
   })
 }

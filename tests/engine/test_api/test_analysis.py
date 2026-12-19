@@ -463,3 +463,28 @@ class TestPauseResumeAndProgressLimit:
         )
         sse_resp = await client.get(f"/analysis/library/{lib_id}/progress")
         assert sse_resp.status_code == 429
+
+
+async def test_batch_rejects_file_replacing_library_directory(client_with_lib):
+    client, lib_id, db, pipeline = client_with_lib
+    async with db.conn.execute("SELECT root_path FROM libraries") as cur:
+        root = Path((await cur.fetchone())[0])
+    await asyncio.to_thread(root.rename, root.with_name("disconnected"))
+    await asyncio.to_thread(root.write_text, "No longer a directory")
+    response = await client.post("/analysis/batch", json={"library_id": lib_id})
+    assert response.status_code == 409
+    pipeline.analyze.assert_not_awaited()
+
+
+async def test_batch_reports_input_change_detected_by_hash_backfill(client_with_lib):
+    client, lib_id, db, pipeline = client_with_lib
+    async with (
+        db.transaction() as conn,
+        conn.execute("UPDATE photos SET file_hash=NULL RETURNING file_path") as cur,
+    ):
+        changed = Path((await cur.fetchone())[0])
+    await asyncio.to_thread(changed.write_bytes, b"changed")
+    response = await client.post("/analysis/batch", json={"library_id": lib_id})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "source_changed"
+    pipeline.analyze.assert_not_awaited()

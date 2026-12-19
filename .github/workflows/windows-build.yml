@@ -212,7 +212,7 @@ jobs:
         env:
           PLUMELENS_SMOKE_PHOTO_LIMIT: '1'
         run: |
-          npx playwright test --config tests/e2e-electron/playwright.config.ts packaged-smoke.spec.ts
+          npx playwright test --config tests/e2e-electron/playwright.config.ts --output=test-results/windows-default packaged-smoke.spec.ts
 
       - name: Run packaged smoke specs on CPU
         if: ${{ !cancelled() && steps.prepare_smoke.outcome == 'success' }}
@@ -226,7 +226,7 @@ jobs:
           PLUMELENS_ANALYSIS_CONCURRENCY: '1'
           PLUMELENS_SMOKE_PHOTO_LIMIT: '1'
         run: |
-          npx playwright test --config tests/e2e-electron/playwright.config.ts cold-start.spec.ts packaged-smoke.spec.ts
+          npx playwright test --config tests/e2e-electron/playwright.config.ts --output=test-results/windows-cpu cold-start.spec.ts packaged-smoke.spec.ts
 
       - name: Upload smoke test diagnostics
         if: failure()

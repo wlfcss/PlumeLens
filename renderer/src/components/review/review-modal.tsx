@@ -63,6 +63,8 @@ import {
   speciesSourceTone,
 } from '@/lib/species-source'
 import { cn } from '@/lib/utils'
+import { extractPhotoLocation } from '@/lib/workspace-projection'
+import { birdBoxKey } from './bird-box'
 import { ReviewImageStage, type SyncLoupeState } from './review-image-stage'
 import { SpeciesOverrideEditor } from './species-override-editor'
 import { useModalDialog } from '@/hooks/use-modal-dialog'
@@ -79,12 +81,24 @@ const REVIEW_FILMSTRIP_ITEM_ESTIMATE = REVIEW_FILMSTRIP_ITEM_WIDTH + REVIEW_FILM
 // nonce 用于强制重 mount,同键连按时重新触发动画。
 type HudFlashState = { grade: PhotoGrade; nonce: number; photoId: string } | null
 
+export type ReviewSnapshot = string | BirdDetectionRecord[]
+
 export type ReviewSaveFeedback = {
   photoId: string
+  birdIndex?: number
+  boxKey?: string | null
+  inputRevision?: number
+  snapshot?: ReviewSnapshot
   requestId: number
   status: 'saving' | 'saved' | 'error'
   grade?: PhotoGrade
   message?: string
+}
+
+export type SpeciesSaveFailure = ReviewSaveFeedback & {
+  status: 'error'
+  birdIndex: number
+  message: string
 }
 
 const GRADE_HUD_TONE: Record<PhotoGrade, 'success' | 'warning' | 'neutral' | 'accent'> = {
@@ -109,10 +123,53 @@ function hasOpenPopover(): boolean {
   }
 }
 
+// Never guess between overlapping detections or reuse an index after reanalysis.
+function uniqueBird(photo: PhotoRecord, key: string | null) {
+  if (!key) return null
+  const matches = photo.birdDetections?.filter((bird) => birdBoxKey(bird.bbox) === key)
+  return matches?.length === 1 ? matches[0] : null
+}
+
+type ReviewBirdChoice = {
+  photoId: string
+  inputRevision?: number
+} & ({ boxKey: string } | { boxKey: null; index: number; snapshot: ReviewSnapshot })
+
+function useReviewBird(photo: PhotoRecord | null) {
+  const [choice, setChoice] = useState<ReviewBirdChoice | null>(null)
+  const birds = photo?.birdDetections
+  // Legacy detections have no stable box. Without a revision, trust only this list instance.
+  const snapshot = photo?.reviewRevision || birds
+  let selected: BirdDetectionRecord | null | undefined
+  if (photo && choice?.photoId === photo.id && choice.inputRevision === photo.inputRevision) {
+    if (choice.boxKey !== null) {
+      selected = uniqueBird(photo, choice.boxKey)
+    } else if (choice.snapshot === snapshot) {
+      selected = birds?.find((item) => item.index === choice.index && !birdBoxKey(item.bbox))
+    }
+  }
+  if (choice?.boxKey === null && !selected) setChoice(null)
+  const bird = selected ?? birds?.find((bird) => bird.isBest) ?? birds?.[0] ?? null
+  const select = (index: number) => {
+    const target = birds?.find((item) => item.index === index)
+    if (!photo || !target || !snapshot) return
+    const identity = { photoId: photo.id, inputRevision: photo.inputRevision }
+    const boxKey = birdBoxKey(target.bbox)
+    setChoice(boxKey ? { ...identity, boxKey } : { ...identity, boxKey, index, snapshot })
+  }
+  const bbox = bird ? bird.bbox : (photo?.bestBbox ?? null)
+  return { bird, select, snapshot, bbox: birdBoxKey(bbox) ? bbox : null }
+}
+
+function reviewPose(photo: PhotoRecord, bird: BirdDetectionRecord | null) {
+  return bird?.pose ?? (!bird || bird.isBest ? photo.bestPose : null) ?? null
+}
+
 export function ReviewModal({
   saveError,
   saving,
   saveFeedback,
+  speciesFailures,
   onDismissError,
   outsideSelection = false,
   sequenceTotalCount = null,
@@ -129,7 +186,8 @@ export function ReviewModal({
   saveError?: string | null
   saving?: boolean
   saveFeedback?: ReviewSaveFeedback | null
-  onDismissError?: () => void
+  speciesFailures?: SpeciesSaveFailure[]
+  onDismissError?: (requestId: number) => void
   outsideSelection?: boolean
   sequenceTotalCount?: number | null
   detail: ReviewDetail
@@ -142,6 +200,9 @@ export function ReviewModal({
     birdIndex: number,
     species: SpeciesOverrideValue | null,
     bbox?: SpeciesOverrideBBox | null,
+    inputRevision?: number,
+    reviewedBoxes?: SpeciesOverrideBBox[],
+    snapshot?: ReviewSnapshot,
   ) => void
   onThumbnailLoadStatus: (photoId: string, status: ThumbnailLoadStatus) => void
   photos: PhotoRecord[]
@@ -188,29 +249,10 @@ export function ReviewModal({
   const imgH = photo.imageHeight ?? null
   const aspect = imgW && imgH && imgW > 0 && imgH > 0 ? imgW / imgH : null
 
-  // Active bird index（多鸟图切换鸟时驱动 bbox / pose / IQA 裁切跟随变动）。
-  // 默认值是 best detection 的 index；photo 切换时 reset。state 提升到 ReviewModal
-  // 是因为 SpeciesOverrideEditor 改 activeIndex 后，左侧 ReviewImageStage 也要响应。
-  // useMemo 依赖直接走 photo.birdDetections（稳定 prop ref），不走 `?? []` 派生值
-  // — 派生 `[]` 每次 render 是新引用，会让 memo 永远 miss。
-  const bestDetectionIndex = useMemo(() => {
-    const dets = photo.birdDetections ?? []
-    const best = dets.find((d) => d.isBest)
-    return best?.index ?? dets[0]?.index ?? 0
-  }, [photo.birdDetections])
-  const [activeBirdIndex, setActiveBirdIndex] = useState<number>(bestDetectionIndex)
-  useEffect(() => {
-    setActiveBirdIndex(bestDetectionIndex)
-  }, [photo.id, photo.inputRevision, bestDetectionIndex])
-
-  const activeBird = useMemo(
-    () => (photo.birdDetections ?? []).find((d) => d.index === activeBirdIndex) ?? null,
-    [photo.birdDetections, activeBirdIndex],
-  )
-
-  // bbox / pose 优先用 activeBird 的，fallback 到 photo-level 兼容老数据 / 单鸟无 detections 数组场景
-  const bbox = activeBird?.bbox ?? photo.bestBbox ?? null
-  const pose = activeBird?.pose ?? photo.bestPose ?? null
+  const primaryBird = useReviewBird(photo)
+  const activeBird = primaryBird.bird
+  const bbox = primaryBird.bbox
+  const pose = reviewPose(photo, activeBird)
   // AF 覆盖层是 photo-level（机身只写一份 EXIF AFInfo，不分鸟），切换 activeBird 不影响。
   // Canon 官方语义中，单点 / 扩展 / Zone / Whole area 的呈现不同。
   // 新数据使用结构化 af_area；旧数据退回 legacy af_point。
@@ -312,14 +354,11 @@ export function ReviewModal({
   const detailReview = compareActive && compareFocus === 'b' ? compareReview : review
   const detailReady =
     compareActive && compareFocus === 'b' ? Boolean(compareReview.photo) : detailsReady
-  const detailBestBird = useMemo(() => {
-    const dets = compareTargetPhoto.birdDetections ?? []
-    return dets.find((d) => d.isBest) ?? dets[0] ?? null
-  }, [compareTargetPhoto.birdDetections])
-  const detailActiveBird =
-    compareActive && compareFocus === 'b' ? detailBestBird : activeBird
-  const detailBbox = detailActiveBird?.bbox ?? compareTargetPhoto.bestBbox ?? null
-  const detailPose = detailActiveBird?.pose ?? compareTargetPhoto.bestPose ?? null
+  const comparisonBird = useReviewBird(hydratedComparePhoto)
+  const detailBird = compareActive && compareFocus === 'b' ? comparisonBird : primaryBird
+  const detailActiveBird = detailBird.bird
+  const detailBbox = detailBird.bbox
+  const detailPose = reviewPose(compareTargetPhoto, detailActiveBird)
   const detailHasBirdSubject = Boolean(
     detailActiveBird || detailBbox || compareTargetPhoto.birdCount > 0,
   )
@@ -332,8 +371,8 @@ export function ReviewModal({
     [compareCandidates, comparePhoto],
   )
   const gradeExplanation = useMemo(
-    () => describePhotoGradeExplanation(compareTargetPhoto, compareTargetPhoto.bestPose ?? detailPose, t),
-    [compareTargetPhoto, detailPose, t],
+    () => describePhotoGradeExplanation(compareTargetPhoto, compareTargetPhoto.bestPose, t),
+    [compareTargetPhoto, t],
   )
   const detailSharpness = useMemo(
     () => formatLocalSharpnessDisplay(compareTargetPhoto, detailActiveBird, t),
@@ -400,7 +439,14 @@ export function ReviewModal({
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || hasOpenPopover()) return
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        hasOpenPopover()
+      ) {
+        return
+      }
       const openDialogs = document.querySelectorAll('dialog[open]')
       if (openDialogs.length > 0 && openDialogs[openDialogs.length - 1] !== dialogRef.current) {
         return
@@ -502,8 +548,40 @@ export function ReviewModal({
   ])
 
   const activeFeedback = useMemo(() => {
+    const failure = speciesFailures?.find((item) => item.photoId === compareTargetPhoto.id)
+    if (failure) return failure
     if (saveFeedback !== undefined) {
-      return saveFeedback && saveFeedback.photoId === compareTargetPhoto.id ? saveFeedback : null
+      if (!saveFeedback || saveFeedback.photoId !== compareTargetPhoto.id) return null
+      if (saveFeedback.status === 'error') return saveFeedback
+      if (
+        saveFeedback.inputRevision !== undefined &&
+        saveFeedback.inputRevision !== compareTargetPhoto.inputRevision
+      ) {
+        return null
+      }
+      if (saveFeedback.boxKey === null) {
+        if (
+          !detailActiveBird ||
+          birdBoxKey(detailActiveBird.bbox) ||
+          saveFeedback.birdIndex !== detailActiveBird.index ||
+          saveFeedback.inputRevision !== compareTargetPhoto.inputRevision ||
+          !saveFeedback.snapshot ||
+          saveFeedback.snapshot !== detailBird.snapshot
+        ) {
+          return null
+        }
+      } else if (saveFeedback.boxKey !== undefined) {
+        const match = detailActiveBird
+          ? uniqueBird(compareTargetPhoto, saveFeedback.boxKey) === detailActiveBird
+          : saveFeedback.boxKey && saveFeedback.boxKey === birdBoxKey(compareTargetPhoto.bestBbox)
+        if (!match) return null
+      } else if (
+        saveFeedback.birdIndex !== undefined &&
+        saveFeedback.birdIndex !== (detailActiveBird?.index ?? 0)
+      ) {
+        return null
+      }
+      return saveFeedback
     }
     if (saveError) {
       return {
@@ -517,7 +595,15 @@ export function ReviewModal({
       return { photoId: compareTargetPhoto.id, requestId: 0, status: 'saving' as const }
     }
     return null
-  }, [compareTargetPhoto.id, saveError, saveFeedback, saving])
+  }, [
+    compareTargetPhoto,
+    detailActiveBird,
+    detailBird.snapshot,
+    saveError,
+    saveFeedback,
+    saving,
+    speciesFailures,
+  ])
 
   const handleFilmstripSelectPhoto = useCallback(
     (selectedId: string) => {
@@ -562,8 +648,19 @@ export function ReviewModal({
       <div className="review-panel" onPointerDown={(event) => event.stopPropagation()}>
         {activeFeedback?.status === 'error' ? (
           <div className="review-save-feedback" role="alert">
-            <span>{activeFeedback.message ?? saveError}</span>
-            <button type="button" className="button-ghost button-compact" onClick={onDismissError}>
+            <span>
+              {activeFeedback.birdIndex !== undefined
+                ? t('selection.birdSaveError', {
+                    bird: activeFeedback.birdIndex + 1,
+                    message: activeFeedback.message,
+                  })
+                : (activeFeedback.message ?? saveError)}
+            </span>
+            <button
+              type="button"
+              className="button-ghost button-compact"
+              onClick={() => onDismissError?.(activeFeedback.requestId)}
+            >
               {t('common.close')}
             </button>
           </div>
@@ -842,7 +939,7 @@ export function ReviewModal({
                   }
                   imgW={comparePhoto.imageWidth ?? null}
                   imgH={comparePhoto.imageHeight ?? null}
-                  bbox={showBbox ? (comparePhoto.bestBbox ?? null) : null}
+                  bbox={showBbox ? comparisonBird.bbox : null}
                   pose={null}
                   afOverlay={null}
                   photoId={comparePhoto.id}
@@ -939,6 +1036,15 @@ export function ReviewModal({
             <div className="review-grade-explain" data-explain-kind={gradeExplanation.kind}>
               <span>{gradeExplanation.summary}</span>
               {gradeExplanation.detail ? <small>{gradeExplanation.detail}</small> : null}
+              {compareTargetPhoto.decision ? (
+                <button
+                  className="text-button"
+                  onClick={() => onSetDecision(compareTargetPhoto.id, null)}
+                  type="button"
+                >
+                  {t('selection.actions.clearDecision')}
+                </button>
+              ) : null}
             </div>
             {stageNotices.length > 0 ? (
               <ul
@@ -1008,17 +1114,31 @@ export function ReviewModal({
               </>
             ) : null}
 
-            <TagCluster photo={compareTargetPhoto} t={t} />
+            {/* Photo tags are derived from the primary detection only. */}
+            {!detailActiveBird || detailActiveBird.isBest ? (
+              <TagCluster photo={compareTargetPhoto} t={t} />
+            ) : null}
 
             <SpeciesOverrideEditor
-              activeBirdIndex={
-                compareActive && compareFocus === 'b'
-                  ? (detailActiveBird?.index ?? 0)
-                  : activeBirdIndex
-              }
+              activeBirdIndex={detailActiveBird?.index ?? 0}
               detailsReady={detailReady}
-              onSetActiveBirdIndex={setActiveBirdIndex}
-              onSetSpeciesOverride={onSetSpeciesOverride}
+              onSetActiveBirdIndex={detailBird.select}
+              onSetSpeciesOverride={(photoId, index, species, bbox) =>
+                onSetSpeciesOverride(
+                  photoId,
+                  index,
+                  species,
+                  bbox,
+                  compareTargetPhoto.inputRevision,
+                  compareTargetPhoto.birdDetections?.map(({ bbox: { x1, y1, x2, y2 } }) => ({
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                  })),
+                  detailBird.snapshot,
+                )
+              }
               photo={compareTargetPhoto}
               t={t}
             />
@@ -1385,13 +1505,16 @@ function ScoreHeader({
   const sourceDetail = speciesSourceDetail(photo, t, activeBird)
   const sourceBadge = speciesSourceBadge(photo, t, activeBird)
   const sourceKind = speciesSourceKind(photo, activeBird)
+  const allowPhotoFallback = !activeBird || activeBird.isBest
   const speciesName =
-    activeBird?.speciesName ?? effectiveSpeciesName(photo) ?? t('selection.photo.unidentified')
-  const speciesLatinName = activeBird?.speciesLatinName ?? effectiveSpeciesLatinName(photo)
+    activeBird?.speciesName ?? (allowPhotoFallback ? effectiveSpeciesName(photo) : null)
+  const speciesLatinName =
+    activeBird?.speciesLatinName ?? (allowPhotoFallback ? effectiveSpeciesLatinName(photo) : null)
   const speciesIdentity = {
-    englishName: activeBird?.speciesEnglishName ?? photo.speciesEnglishName ?? null,
+    englishName:
+      activeBird?.speciesEnglishName ?? (allowPhotoFallback ? photo.speciesEnglishName : null),
     latinName: speciesLatinName,
-    name: activeBird?.speciesName ?? effectiveSpeciesName(photo),
+    name: speciesName,
   }
   // 多鸟图：当前鸟的提示（克制小字，section-label 同级语义）
   const showBirdHint = totalBirds >= 2 && activeBird != null
@@ -1411,7 +1534,7 @@ function ScoreHeader({
       </div>
       <div className="score-header__species">
         <SpeciesNameAction identity={speciesIdentity} t={t}>
-          {speciesName}
+          {speciesName ?? speciesLatinName ?? t('selection.photo.unidentified')}
         </SpeciesNameAction>
         {sourceBadge && sourceKind ? (
           <em className={cn('species-source-inline', `species-source-inline--${sourceKind}`)}>
@@ -1635,7 +1758,7 @@ function ExifPanel({
   })()
   const lens = fmt('LensModel')
   const dt = fmt('DateTimeOriginal') !== '--' ? fmt('DateTimeOriginal') : fmt('DateTime')
-  const gps = extractGpsCoords(exif)
+  const gps = extractPhotoLocation(exif)
 
   return (
     <div className="exif-panel">
@@ -1731,84 +1854,6 @@ function GpsRows({
       ) : null}
     </>
   )
-}
-
-/** 从 EXIF 抽 GPS 坐标。返回十进制度(WGS84),不可解析返回 null。 */
-function extractGpsCoords(
-  exif: Record<string, unknown>,
-): { lat: number; lon: number; alt: number | null } | null {
-  // 后端 scanner._extract_exif 把 GPSInfo 子目录展开为 dict (含 GPSLatitudeRef/
-  // GPSLatitude/GPSLongitudeRef/GPSLongitude/GPSAltitude...);GPSLatitude 是 [度,分,秒]
-  // 三元组(都是 number)。
-  const gps = exif['GPSInfo']
-  if (!gps || typeof gps !== 'object') return null
-  const g = gps as Record<string, unknown>
-  const lat = gpsCoordinateToDecimal(
-    mappingValue(g, 'GPSLatitude', '2'),
-    mappingValue(g, 'GPSLatitudeRef', '1'),
-  )
-  const lon = gpsCoordinateToDecimal(
-    mappingValue(g, 'GPSLongitude', '4'),
-    mappingValue(g, 'GPSLongitudeRef', '3'),
-  )
-  if (lat === null || lon === null) return null
-  let alt: number | null = null
-  const a = scalarToNumber(mappingValue(g, 'GPSAltitude', '6'))
-  if (a !== null) {
-    // GPSAltitudeRef: 0 = 海平面以上,1 = 海平面以下(很罕见)
-    alt = scalarToNumber(mappingValue(g, 'GPSAltitudeRef', '5')) === 1 ? -a : a
-  }
-  return { lat, lon, alt }
-}
-
-function mappingValue(mapping: Record<string, unknown>, ...keys: string[]): unknown {
-  for (const key of keys) {
-    if (Object.hasOwn(mapping, key)) return mapping[key]
-  }
-  return null
-}
-
-function scalarToNumber(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return value
-  if (typeof value === 'string') {
-    const parsed = Number(value.trim())
-    return Number.isFinite(parsed) ? parsed : null
-  }
-  if (Array.isArray(value) && value.length === 2) {
-    const numerator = scalarToNumber(value[0])
-    const denominator = scalarToNumber(value[1])
-    if (numerator === null || denominator === null || denominator === 0) return null
-    return numerator / denominator
-  }
-  if (value && typeof value === 'object') {
-    const rational = value as Record<string, unknown>
-    const numerator = scalarToNumber(rational['numerator'])
-    const denominator = scalarToNumber(rational['denominator'])
-    if (numerator === null || denominator === null || denominator === 0) return null
-    return numerator / denominator
-  }
-  return null
-}
-
-function gpsCoordinateToDecimal(dms: unknown, ref: unknown): number | null {
-  if (!Array.isArray(dms) || dms.length < 3) return null
-  const [d, m, s] = dms
-  const degree = scalarToNumber(d)
-  const minute = scalarToNumber(m)
-  const second = scalarToNumber(s)
-  if (degree === null || minute === null || second === null) return null
-  let value = degree + minute / 60 + second / 3600
-  if (!Number.isFinite(value)) return null
-  // S(South) / W(West) → 负值
-  const refText =
-    typeof ref === 'string'
-      ? ref.trim().toUpperCase()
-      : String(ref ?? '')
-          .trim()
-          .toUpperCase()
-  if (refText === 'S' || refText === 'W') value = -value
-  if (!['N', 'E', 'S', 'W'].includes(refText)) return null
-  return value
 }
 
 function formatGpsCoords(gps: { lat: number; lon: number; alt: number | null }): string {

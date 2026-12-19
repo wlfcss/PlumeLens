@@ -51,9 +51,20 @@ def main():
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--repeats", type=int, default=5)
     args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
     import onnxruntime as ort
 
-    picture = next((ROOT / "resources/species-artwork").glob("*.webp"))
+    reference_report = (
+        json.loads(args.reference.read_text(encoding="utf-8")) if args.reference else None
+    )
+    pictures = sorted((ROOT / "resources/species-artwork").glob("*.webp"))
+    if reference_report is not None:
+        pictures = [path for path in pictures if path.name == reference_report["sample"]]
+    if not pictures:
+        parser.error("Benchmark artwork sample is unavailable")
+    picture = pictures[0]
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     image = Image.open(picture).convert("RGB")
     report = {
         "platform": platform.platform(),
@@ -63,9 +74,10 @@ def main():
         "repeats": args.repeats,
         "models": {},
     }
-    if "DmlExecutionProvider" not in ort.get_available_providers():
+    models = {} if args.species_only or args.species_cpu_only else MODELS
+    if models and "DmlExecutionProvider" not in ort.get_available_providers():
         raise RuntimeError("DirectML is not installed")
-    for name, filename in ({} if args.species_only or args.species_cpu_only else MODELS).items():
+    for name, filename in models.items():
         path = str(ROOT / "engine/models" / filename)
         cpu = create_session(path, providers=["CPUExecutionProvider"])
         gpu = create_session(path, providers=["DmlExecutionProvider", "CPUExecutionProvider"])
@@ -76,7 +88,12 @@ def main():
         inputs = {info.name: np.ascontiguousarray(pixels.transpose(2, 0, 1)[None])}
         expected, cpu_ms = timed(partial(cpu.run, None, inputs), args.repeats)
         actual, gpu_ms = timed(partial(gpu.run, None, inputs), args.repeats)
-        finite = all(np.isfinite(value).all() for value in actual)
+        # Runtime sessions can fall back during initialization or first Run.
+        if "DmlExecutionProvider" not in gpu.get_providers():
+            raise RuntimeError(f"{name}: DirectML session fell back to CPU")
+        finite = all(np.isfinite(value).all() for value in (*expected, *actual))
+        if not finite:
+            raise RuntimeError(f"{name}: non-finite output in CPU or DirectML session")
         # TopK output slots with equal/near-zero confidence may be permuted by
         # different backends. Compare meaningful detections, not empty slots.
         reference, observed = expected, actual
@@ -145,8 +162,8 @@ def main():
             )
 
         print("Running species CPU reference", flush=True)
-        if args.reference:
-            reference = json.loads(args.reference.read_text(encoding="utf-8"))["species_reference"]
+        if reference_report is not None:
+            reference = reference_report["species_reference"]
             expected = (
                 np.array(reference["probabilities"], dtype=np.float32),
                 np.array(reference["reject"], dtype=np.float32),
@@ -154,6 +171,8 @@ def main():
             cpu_ms = reference["cpu_ms"]
         else:
             expected, cpu_ms = timed(lambda: forward(classifier._model, x), args.repeats)
+        if not all(np.isfinite(value).all() for value in expected):
+            raise RuntimeError("Non-finite species CPU reference")
         if args.species_cpu_only:
             report["species_reference"] = {
                 "cpu_ms": cpu_ms,
@@ -174,6 +193,10 @@ def main():
         actual, gpu_ms = timed(
             lambda: forward(classifier._model, gpu_x), args.repeats, torch.cuda.synchronize
         )
+        if any(a.shape != b.shape for a, b in zip(expected, actual, strict=True)):
+            raise RuntimeError("Species CPU and ROCm output shapes differ")
+        if not all(np.isfinite(value).all() for value in actual):
+            raise RuntimeError("Non-finite species ROCm output")
         report["species"] = {
             "cpu_ms": cpu_ms,
             "rocm_ms": gpu_ms,
@@ -186,7 +209,6 @@ def main():
         }
         print("species", json.dumps(report["species"]), flush=True)
         faulthandler.cancel_dump_traceback_later()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 

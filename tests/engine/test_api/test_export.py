@@ -206,6 +206,53 @@ async def test_export_copies_selected_photos_companions_and_manifest(
     assert p4["错误原因"] == "源文件不存在"
 
 
+@pytest.mark.parametrize("directory", [False, True])
+async def test_partial_relink_skips_missing_selected_photo_pending_scan(
+    export_client: tuple[AsyncClient, Path], tmp_path: Path, directory: bool
+) -> None:
+    client, root = export_client
+    db = client._transport.app.state.db  # type: ignore[attr-defined]
+    async with db.transaction() as conn:
+        await conn.execute("UPDATE photos SET input_needs_scan=1 WHERE id='p4'")
+        await conn.execute("UPDATE analysis_results SET is_active=0 WHERE photo_id='p4'")
+        await conn.execute(
+            "INSERT INTO photo_decisions (photo_id,decision,updated_at) "
+            "VALUES ('p4','select','now')"
+        )
+    if directory:
+        await AsyncPath(root / "missing.jpg").mkdir()
+    response = await client.post(
+        "/export/library/lib-export",
+        json={"target_dir": str(tmp_path / "partial"), "grades": ["select"]},
+    )
+    data = await _await_export(client, response)
+    assert data["selected_count"] == 2
+    assert data["exported_count"] == data["skipped_missing"] == 1
+    assert data["failed_count"] == 0
+
+
+async def test_partial_relink_skips_missing_companion_only_when_requested(
+    export_client: tuple[AsyncClient, Path], tmp_path: Path
+) -> None:
+    client, _ = export_client
+    db = client._transport.app.state.db  # type: ignore[attr-defined]
+    async with db.transaction() as conn:
+        await conn.execute("UPDATE photos SET input_needs_scan=1 WHERE id='p5'")
+        await conn.execute(
+            "INSERT INTO photo_decisions (photo_id,decision,updated_at) "
+            "VALUES ('p5','usable','now')"
+        )
+    body = {"target_dir": str(tmp_path / "partial"), "grades": ["usable"]}
+    url = "/export/library/lib-export"
+    data = await _await_export(client, await client.post(url, json=body))
+    assert data["selected_count"] == 2
+    assert data["exported_count"] == data["skipped_missing"] == 1
+    assert data["failed_count"] == 0
+    response = await client.post(url, json=body | {"formats": ["JPG"]})
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "source_changed"
+
+
 async def test_export_rejects_missing_source_root(
     export_client: tuple[AsyncClient, Path],
     tmp_path: Path,
@@ -591,7 +638,11 @@ async def test_export_rolls_back_main_file_when_explicit_companion_is_missing(
         },
     )
 
-    data = await _await_export(client, response)
+    assert response.status_code == 200
+    snapshot = await _await_job(client, response.json()["job_id"])
+    assert snapshot["status"] == "failed"
+    assert snapshot["error"]["code"] == "all_sources_missing"
+    data = snapshot["result"]
     output_dir = AsyncPath(data["output_dir"])
     assert data["selected_count"] == 1
     assert data["exported_count"] == 0
@@ -601,6 +652,7 @@ async def test_export_rolls_back_main_file_when_explicit_companion_is_missing(
     assert not await (output_dir / "missing-companion.jpg").exists()
 
     manifest = json.loads(await AsyncPath(data["manifest"]["json"]).read_text(encoding="utf-8"))
+    assert manifest["导出摘要"]["任务状态"] == "导出失败"
     p5 = next(row for row in manifest["照片清单"] if row["照片ID"] == "p5")
     assert p5["错误原因"] == "同伴文件不存在"
     assert p5["已导出照片"] == "否"
@@ -1260,3 +1312,121 @@ async def test_raw_sidecar_export_preserves_corrupt_xmp_verbatim_and_reports_war
     row = next(item for item in report["照片清单"] if item["文件名"] == "a.jpg")
     assert row["已导出XMP"] == "否"
     assert "保留原有 XMP 边车" in row["错误原因"]
+
+
+async def test_format_filter_freezes_only_matching_files_and_sidecars(
+    export_client, tmp_path: Path
+) -> None:
+    client, _ = export_client
+    response = await client.post(
+        "/export/library/lib-export",
+        json={
+            "target_dir": str(tmp_path / "dst"),
+            "formats": ["CR3"],
+            "include_xmp_sidecars": True,
+            "grades": ["select", "usable"],
+        },
+    )
+    data = await _await_export(client, response)
+    assert response.json()["total"] == data["selected_count"] == 1
+    assert data["companion_count"] == data["xmp_count"] == 1
+    assert data["skipped_missing"] == 0
+    output = AsyncPath(data["output_dir"])
+    assert not await (output / "sub" / "b.xmp").exists()
+    manifest = json.loads(await AsyncPath(data["manifest"]["json"]).read_text())
+    assert [row["照片ID"] for row in manifest["照片清单"]] == ["p1"]
+    assert str(tmp_path) not in json.dumps(manifest, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("operation", ["delete", "clear"])
+async def test_export_in_preflight_cannot_start_after_library_removal(
+    export_client, tmp_path, monkeypatch, operation
+):
+    from engine.services import exporter
+
+    client, _ = export_client
+    original = exporter._freeze_export_photos
+    prepared, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(*args):
+        snapshot = await original(*args)
+        prepared.set()
+        await release.wait()
+        return snapshot
+
+    monkeypatch.setattr(exporter, "_freeze_export_photos", hold)
+    target = tmp_path / "deliver"
+    start = asyncio.create_task(
+        client.post("/export/library/lib-export", json={"target_dir": str(target)})
+    )
+    try:
+        await asyncio.wait_for(prepared.wait(), 3)
+        if operation == "delete":
+            assert (await client.delete("/library/lib-export")).status_code == 204
+        else:
+            response = await client.post("/settings/history/clear", json={"confirm": True})
+            assert response.status_code == 200
+    finally:
+        release.set()
+    response = await start
+    await exporter.wait_for_export_jobs()
+    assert response.status_code == 404
+    assert not await AsyncPath(target).exists()
+    assert not await AsyncPath(tmp_path / "export_jobs").exists()
+
+
+async def test_library_delete_refuses_if_analysis_did_not_stop(export_client, monkeypatch):
+    from engine.services import analysis_worker
+
+    client, _ = export_client
+
+    async def blocked(_library_id):
+        return False
+
+    monkeypatch.setattr(analysis_worker, "cancel_library_worker", blocked)
+    response = await client.delete("/library/lib-export")
+    assert response.status_code == 409
+    assert (await client.get("/library/lib-export")).status_code == 200
+
+
+@pytest.mark.parametrize("operation", ["delete", "clear"])
+async def test_export_timeout_keeps_analysis_running(export_client, monkeypatch, operation):
+    from unittest.mock import AsyncMock
+
+    from engine.services import analysis_worker, exporter
+
+    client, _ = export_client
+    stop = AsyncMock(return_value=True)
+    method = "cancel_library_worker" if operation == "delete" else "cancel_all_workers"
+    monkeypatch.setattr(analysis_worker, method, stop)
+    monkeypatch.setattr(exporter, "wait_for_export_jobs", AsyncMock(return_value=False))
+    if operation == "delete":
+        response = await client.delete("/library/lib-export")
+    else:
+        response = await client.post("/settings/history/clear", json={"confirm": True})
+    assert response.status_code == 409
+    stop.assert_not_awaited()
+    assert (await client.get("/library/lib-export")).status_code == 200
+
+
+async def test_manifest_uses_same_capture_times_as_library(export_client, tmp_path: Path):
+    client, _ = export_client
+    db = client._transport.app.state.db
+    async with db.transaction() as conn:
+        for pid, captured in (("p1", "2026-05-05T09:08:07+08:00"), ("p2", "invalid")):
+            await conn.execute(
+                "UPDATE photos SET exif_json=? WHERE id=?",
+                (json.dumps({"DateTimeOriginal": captured}), pid),
+            )
+    rows = (await client.get("/library/lib-export")).json()["photos"]
+    shown = {row["id"]: row["shot_at"] for row in rows}
+    assert shown["p1"] == "2026-05-05T09:08:07+08:00"
+    assert shown["p2"] == "2026-05-05T09:01:00"
+    response = await client.post(
+        "/export/library/lib-export",
+        json={"target_dir": str(tmp_path / "out"), "grades": ["select", "usable"]},
+    )
+    result = await _await_export(client, response)
+    manifest = json.loads(await AsyncPath(result["manifest"]["json"]).read_text())
+    exported = {row["照片ID"]: row["拍摄时间"] for row in manifest["照片清单"]}
+    assert {pid: exported[pid] for pid in ("p1", "p2")} == {pid: shown[pid] for pid in ("p1", "p2")}

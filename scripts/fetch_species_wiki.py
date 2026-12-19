@@ -26,6 +26,7 @@ Wikipedia policy:
     User-Agent 显式标识项目来源（meta.wikimedia.org/wiki/User-Agent_policy）。
     批量请求 + sleep 控制速率；仅当页面封面疑似非摄影图时查询 Commons 候选照片。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -45,10 +46,7 @@ TAXONOMY_PATH = Path("engine/models/species/canonical_extended.parquet")
 OUTPUT_PATH = Path("engine/models/species_wiki.parquet")
 COMMONS_API_URL = "https://commons.wikimedia.org/w/api.php"
 
-USER_AGENT = (
-    "PlumeLens/0.1 (https://github.com/wlfcss/PlumeLens; "
-    "bird photo curation desktop app)"
-)
+USER_AGENT = "PlumeLens/0.1 (https://github.com/wlfcss/PlumeLens; bird photo curation desktop app)"
 BATCH_SIZE = 20  # MediaWiki exlimit=max 对非 bot 账号上限是 20
 SLEEP_BETWEEN_BATCHES = 0.5  # 秒
 REQUEST_TIMEOUT = 15
@@ -178,6 +176,8 @@ def _mediawiki_query(
     resp = session.get(url, params=params)
     resp.raise_for_status()
     data = resp.json()
+    if "error" in data or "query" not in data:
+        raise httpx.HTTPError(f"Invalid Wikipedia response for {lang}: {data.get('error')}")
 
     # Build input → final-title mapping
     query = data.get("query", {})
@@ -310,7 +310,10 @@ def _commons_image_candidates(
     }
     resp = session.get(COMMONS_API_URL, params=params)
     resp.raise_for_status()
-    return resp.json().get("query", {}).get("pages", [])
+    data = resp.json()
+    if "error" in data:
+        raise httpx.HTTPError(f"Commons query failed: {data['error']}")
+    return data.get("query", {}).get("pages", [])
 
 
 def _commons_search_photo(
@@ -508,8 +511,7 @@ def _repair_non_photo_images(
         if i % 10 == 0 or i == len(pending):
             _save_results(list(existing.values()))
         print(
-            f"  {i}/{len(pending)} {sci}: "
-            f"{'repaired' if new_url else 'cleared'}",
+            f"  {i}/{len(pending)} {sci}: {'repaired' if new_url else 'cleared'}",
         )
         time.sleep(0.2)
 
@@ -520,15 +522,19 @@ def _repair_non_photo_images(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--limit", type=int, default=None,
+        "--limit",
+        type=int,
+        default=None,
         help="Cap number of species to process (for testing)",
     )
     parser.add_argument(
-        "--force", action="store_true",
+        "--force",
+        action="store_true",
         help="Re-crawl even if already in output",
     )
     parser.add_argument(
-        "--repair-images", action="store_true",
+        "--repair-images",
+        action="store_true",
         help="Replace obvious illustration/specimen thumbnails with Wikimedia Commons photos",
     )
     args = parser.parse_args()
@@ -538,7 +544,7 @@ def main() -> None:
         sys.exit(1)
 
     taxonomy = _load_taxonomy()
-    existing = {} if args.force else _load_existing()
+    existing = _load_existing()
 
     with _session() as session:
         if args.repair_images:
@@ -549,7 +555,7 @@ def main() -> None:
             return
 
         # Species to process
-        pending = [r for r in taxonomy if r["canonical_sci"] not in existing]
+        pending = [r for r in taxonomy if args.force or r["canonical_sci"] not in existing]
         if args.limit is not None:
             pending = pending[: args.limit]
 
@@ -561,7 +567,7 @@ def main() -> None:
             print("Nothing to do.")
             return
 
-        all_results: list[dict[str, Any]] = list(existing.values())
+        failed = 0
         batches = _chunk(pending, BATCH_SIZE)
 
         for i, batch in enumerate(batches, 1):
@@ -569,21 +575,26 @@ def main() -> None:
             try:
                 batch_results = _collect_batch(session, batch)
             except httpx.HTTPError as e:
+                failed += len(batch)
                 print(f"  batch {i}/{len(batches)} failed: {e}", file=sys.stderr)
                 continue
-            all_results.extend(batch_results)
 
-            # 增量落盘
-            _save_results(all_results)
+            # Refresh only successful rows. A limited or interrupted --force
+            # run must preserve every other cached species.
+            existing.update((row["canonical_sci"], row) for row in batch_results)
+            _save_results(list(existing.values()))
 
             zh_hits = sum(1 for r in batch_results if r["zh_extract"])
             en_hits = sum(1 for r in batch_results if r["en_extract"])
             print(
                 f"  batch {i}/{len(batches)}: {len(batch_results)} rows "
-                f"(zh: {zh_hits}, en: {en_hits}) in {time.time()-t0:.1f}s",
+                f"(zh: {zh_hits}, en: {en_hits}) in {time.time() - t0:.1f}s",
             )
             time.sleep(SLEEP_BETWEEN_BATCHES)
 
+        if failed:
+            raise SystemExit(f"Failed to refresh {failed} species. Cached rows were preserved.")
+        all_results = existing.values()
         total = len(all_results)
         zh_total = sum(1 for r in all_results if r["zh_extract"])
         en_total = sum(1 for r in all_results if r["en_extract"])

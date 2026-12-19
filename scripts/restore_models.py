@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import tarfile
+import tempfile
 import zipfile
 from collections.abc import Iterable
 from contextlib import ExitStack
@@ -81,25 +82,34 @@ def restore_models(
             # Gzip seeks backwards require decompression again. Restore tar
             # members in archive order instead of repeatedly rewinding gigabytes.
             ordered.sort(key=lambda name: members[prefix + name].offset_data)
+        # A failed download must leave an existing working installation intact,
+        # even if the bad asset is the last member in the bundle.
+        staging = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root)))
         for name in ordered:
             expected = assets[name]
+            temporary = staging / name
+            temporary.parent.mkdir(parents=True, exist_ok=True)
+            digest, size = hashlib.sha256(), 0
+            with open_member(prefix + name) as source, temporary.open("xb") as destination:
+                for block in iter(lambda: source.read(4 * 1024 * 1024), b""):
+                    size += len(block)
+                    if size > expected["size"]:
+                        raise ValueError(f"Model SHA-256/size mismatch: {name}")
+                    digest.update(block)
+                    destination.write(block)
+            if size != expected["size"] or digest.hexdigest() != expected["sha256"]:
+                raise ValueError(f"Model SHA-256/size mismatch: {name}")
+        # Never let the downloaded bundle replace the reviewed manifest.
+        manifest = root / "manifest.json"
+        publish_manifest = manifest.resolve() != trusted_manifest.resolve()
+        if publish_manifest:
+            (staging / "manifest.json").write_bytes(manifest_bytes)
+        for name in ordered:
             target = targets[name]
             target.parent.mkdir(parents=True, exist_ok=True)
-            temporary = target.with_name(target.name + ".download")
-            digest, size = hashlib.sha256(), 0
-            try:
-                with open_member(prefix + name) as source, temporary.open("wb") as destination:
-                    for block in iter(lambda: source.read(4 * 1024 * 1024), b""):
-                        size += len(block)
-                        digest.update(block)
-                        destination.write(block)
-                if size != expected["size"] or digest.hexdigest() != expected["sha256"]:
-                    raise ValueError(f"Model SHA-256/size mismatch: {name}")
-                temporary.replace(target)
-            finally:
-                temporary.unlink(missing_ok=True)
-        # Never let the downloaded bundle replace the reviewed manifest.
-        (root / "manifest.json").write_bytes(manifest_bytes)
+            (staging / name).replace(target)
+        if publish_manifest:
+            (staging / "manifest.json").replace(manifest)
     return len(assets)
 
 
@@ -116,7 +126,10 @@ def main() -> None:
     args = parser.parse_args()
     required_assets: list[str] | None = None
     if args.require_tracked:
-        from scripts.build_model_manifest import TRACKED_ASSETS
+        if __package__:
+            from .build_model_manifest import TRACKED_ASSETS
+        else:
+            from build_model_manifest import TRACKED_ASSETS
 
         required_assets = list(TRACKED_ASSETS)
     count = restore_models(

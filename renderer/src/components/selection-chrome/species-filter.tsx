@@ -130,7 +130,11 @@ export function SpeciesFilter({
         left: Math.max(8, Math.min(rect.left, window.innerWidth - 352)),
       })
       setQuery('')
-      requestAnimationFrame(() => search.current?.focus({ preventScroll: true }))
+      // A native toggle can arrive after the user already focused an option.
+      // Only transfer focus from the opener, without a delayed second move.
+      if (document.activeElement === trigger.current || document.activeElement === document.body) {
+        search.current?.focus({ preventScroll: true })
+      }
     }
     setOpen(next)
   }

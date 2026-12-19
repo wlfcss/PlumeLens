@@ -118,6 +118,7 @@
       "restartFailed": "Settings were saved, but the engine failed to restart. Restart the app to apply them."
     },
     "geocoding": {
+      "readFailed": "Could not load saved keys. Saving will update only the fields you edit.",
       "title": "Geocoding providers",
       "hint": "Used to resolve photo GPS coordinates to place names. Fill any one — falls back to OpenStreetMap online and offline city DB.",
       "amapLabel": "Amap API Key (Web service)",
@@ -554,6 +555,7 @@
     },
     "actions": {
       "label": "Photo rating actions",
+      "clearDecision": "Clear manual rating",
       "select": "Select",
       "usable": "Usable",
       "record": "Record",
@@ -821,6 +823,7 @@
     "pause": "Pause",
     "resume": "Resume analysis",
     "cancel": "Cancel analysis",
+    "birdSaveError": "Bird {{bird}} at the time of saving — {{message}}",
     "savePhotoFailed": "{{file}}: Save failed. This change was not applied. Please retry."
   },
   "archive": {
@@ -982,6 +985,7 @@
       "ready": "Ready to export",
       "running": "Exporting",
       "success": "Export complete",
+      "missing": "Some source files are missing",
       "error": "Export failed",
       "cancelled": "Cancelled"
     },
@@ -991,6 +995,7 @@
       "openFailed": "Cannot open the output folder. Make sure it still exists.",
       "reset": "New export",
       "stats": "{{exported}} exported, {{companions}} companion files, {{xmp}} XMP metadata writes, {{failed}} failed",
+      "fileStats": "Main files {{main}}, companion files {{companions}}, XMP metadata writes {{xmp}}, failed {{failed}}",
       "cancelledHint": "Cancelled — files finished before cancelling are kept in the output folder"
     },
     "scope": {
@@ -1051,7 +1056,9 @@
     },
     "summary": {
       "label": "Export summary",
-      "count": "{{count}} photos in current range"
+      "count": "{{count}} photos in current range",
+      "completed": "{{completed}} completed",
+      "withMissing": "{{completed}} completed · {{missing}} missing"
     },
     "cancel": "Cancel export",
     "cancelling": "Cancelling…",
@@ -1072,6 +1079,7 @@
       "unknown": "Export failed: {{message}}",
       "selectionChanged": "Selection changed. Counts were refreshed; review them before restarting.",
       "sourceChanged": "Source photos changed. Refresh the folder and retry.",
+      "allSourcesMissing": "Every selected photo is missing its source or companion file. Check the source folder and retry.",
       "partialExport": "Some files failed to export. Check the manifest and output folder.",
       "jobInterrupted": "Export was interrupted by an engine restart. Completed files remain in the output folder.",
       "snapshotWriteFailed": "Could not save export status. Check free space in the data directory.",

@@ -94,6 +94,19 @@ def _old_device(path: Path, old_root: Path) -> int | None:
     return None
 
 
+def matches_recorded_hashes(path: Path, stamp: SourceStamp, known_hashes: set[str]) -> bool:
+    """Require an unambiguous content identity and a stable file throughout the read."""
+    if len(known_hashes) != 1:
+        return False
+    try:
+        verified = sha256_file(path) in known_hashes
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError, PermissionError):
+        verified = False
+    if source_stamp(path) != stamp:
+        raise OSError("Source changed during content verification")
+    return verified
+
+
 def _verify_input(
     old_path: Path,
     new_path: Path,
@@ -102,6 +115,7 @@ def _verify_input(
     analyses: list[RelinkAnalysis],
     *,
     stored_hash: str | None = None,
+    scan_fingerprint: str | None = None,
 ) -> RelinkedInput:
     try:
         current = source_stamp(new_path)
@@ -117,21 +131,20 @@ def _verify_input(
         if analysis.source_path and Path(analysis.source_path) == old_path and analysis.source_hash:
             known_hashes.add(analysis.source_hash)
     if known_hashes:
-        try:
-            verified = known_hashes == {sha256_file(new_path)}
-        except (FileNotFoundError, IsADirectoryError, NotADirectoryError, PermissionError):
-            verified = False
-        if source_stamp(new_path) != current:
-            raise OSError("Source changed while verifying relink")
+        verified = matches_recorded_hashes(new_path, current, known_hashes)
         return RelinkedInput(new_path, current, verified)
 
-    # The companion may only have a physical stamp, even for analyzed photos.
+    # A scan may precede both hashing and analysis. The companion may only
+    # have a physical stamp even after the primary was analyzed.
     # Reuse a nonzero file ID on the same device after a directory rename.
     recorded = {
         stamp
         for analysis in analyses
         if (stamp := _recorded_stamp(analysis.source_fingerprint, slot, old_path)) is not None
     }
+    scanned = _recorded_stamp(scan_fingerprint, slot, old_path)
+    if scanned is not None:
+        recorded.add(scanned)
     verified = bool(
         current.inode
         and current.device
@@ -167,6 +180,8 @@ def verify_relinked_photo(
     old_companion: Path | None,
     file_hash: str | None,
     analyses: list[RelinkAnalysis],
+    *,
+    scan_fingerprint: str | None = None,
 ) -> RelinkedPhoto:
     # Stored paths are rooted at the canonical library path. Use pathlib here
     # to retain Windows drive and case handling and native path separators.
@@ -184,6 +199,7 @@ def verify_relinked_photo(
         0,
         analyses,
         stored_hash=file_hash,
+        scan_fingerprint=scan_fingerprint,
     )
     companion = (
         _verify_input(
@@ -192,6 +208,7 @@ def verify_relinked_photo(
             old_root,
             1,
             analyses,
+            scan_fingerprint=scan_fingerprint,
         )
         if old_companion
         else None

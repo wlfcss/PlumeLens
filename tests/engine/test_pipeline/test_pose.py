@@ -88,6 +88,30 @@ def _make_mock_flight_classifier(
     return classifier
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_flight_timing_cleared_when_next_pose_skips_classifier(monkeypatch, failure):
+    session = _make_mock_session(
+        np.array([_make_raw_row((50, 50, 500, 500), 0.95, _kpts_uniform(0.9))])
+    )
+    flight = _make_mock_flight_classifier(("flying", 0.9, "classifier"))
+    detector, crop = _make_detector(session=session, flight_classifier=flight)
+    timer = MagicMock()
+    timer.perf_counter.side_effect = [1.0, 1.123]
+    monkeypatch.setattr("engine.pipeline.pose.time", timer)
+
+    assert detector.detect(crop) is not None
+    assert detector.last_flight_ms() == pytest.approx(123.0)
+    if failure:
+        session.run.side_effect = RuntimeError("pose error")
+        with pytest.raises(RuntimeError, match="pose error"):
+            detector.detect(crop)
+    else:
+        session.run.return_value = [np.zeros((1, 1, _ROW_WIDTH), dtype=np.float32)]
+        assert detector.detect(crop) is None
+    flight.classify.assert_called_once()
+    assert detector.last_flight_ms() == 0.0
+
+
 # ---------------------------------------------------------------------------
 # 输出维度 + 基础解析
 # ---------------------------------------------------------------------------

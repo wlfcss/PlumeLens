@@ -22,7 +22,7 @@ from engine.core.database import Database
 from engine.services import archive_cache
 from engine.services.geo_constants import UNRESOLVED_COUNTRY
 from engine.services.geocoder import reverse
-from engine.services.gps import parse_gps_from_exif
+from engine.services.gps import GPS_CANDIDATE_SQL, parse_gps_from_exif
 
 logger = structlog.stdlib.get_logger()
 BackfillStatus = Literal["filled", "unresolved", "skipped"]
@@ -44,7 +44,7 @@ def _looks_like_broken_gps(exif_json: str | None) -> bool:
         return False
     if not isinstance(raw, Mapping):
         return False
-    gps = raw.get("GPSInfo")
+    gps = raw.get("GPSInfo", raw)
     if not isinstance(gps, Mapping):
         return False
     return ("GPSLatitude" in gps or "2" in gps) and ("GPSLongitude" in gps or "4" in gps)
@@ -157,6 +157,96 @@ def _split_components(display_name: str) -> dict[str, str | None]:
     return out
 
 
+# GeoNames emits English admin1 names. Keep the province keys aligned with
+# the bundled Chinese map, and never treat a nearest town as an exact POI.
+_OFFLINE_PROVINCES = {
+    "Anhui": "安徽省",
+    "Beijing": "北京市",
+    "Chongqing": "重庆市",
+    "Fujian": "福建省",
+    "Gansu": "甘肃省",
+    "Guangdong": "广东省",
+    "Guangxi": "广西壮族自治区",
+    "Guizhou": "贵州省",
+    "Hainan": "海南省",
+    "Hebei": "河北省",
+    "Heilongjiang": "黑龙江省",
+    "Henan": "河南省",
+    "Hubei": "湖北省",
+    "Hunan": "湖南省",
+    "Inner Mongolia": "内蒙古自治区",
+    "Jiangsu": "江苏省",
+    "Jiangxi": "江西省",
+    "Jilin": "吉林省",
+    "Liaoning": "辽宁省",
+    "Ningxia": "宁夏回族自治区",
+    "Qinghai": "青海省",
+    "Shaanxi": "陕西省",
+    "Shandong": "山东省",
+    "Shanghai": "上海市",
+    "Shanxi": "山西省",
+    "Sichuan": "四川省",
+    "Tianjin": "天津市",
+    "Tibet": "西藏自治区",
+    "Xinjiang": "新疆维吾尔自治区",
+    "Yunnan": "云南省",
+    "Zhejiang": "浙江省",
+}
+
+# The bundled GeoNames data stores the SAR in country and its district in
+# admin1. These names must match the 810000/820000 GeoJSON boundaries.
+OFFLINE_SARS: dict[str, tuple[str, dict[str, str]]] = {
+    "Hong Kong": (
+        "香港特别行政区",
+        {
+            "Central and Western": "中西区",
+            "Wan Chai": "湾仔区",
+            "Eastern District": "东区",
+            "Southern District": "南区",
+            "Yau Tsim Mong District": "油尖旺区",
+            "Sham Shui Po District": "深水埗区",
+            "Kowloon City": "九龙城区",
+            "Wong Tai Sin District": "黄大仙区",
+            "Kwun Tong District": "观塘区",
+            "Tsuen Wan": "荃湾区",
+            "Tuen Mun": "屯门区",
+            "Yuen Long": "元朗区",
+            "North District": "北区",
+            "Tai Po": "大埔区",
+            "Sai Kung District": "西贡区",
+            "Sha Tin": "沙田区",
+            "Kwai Tsing District": "葵青区",
+            "Islands": "离岛区",
+        },
+    ),
+    "Macao": (
+        "澳门特别行政区",
+        {"Our Lady of Carmo": "嘉模堂区", "Saint Francis Xavier": "圣方济各堂区"},
+    ),
+}
+
+
+def _offline_components(location: tuple[str, str, str]) -> dict[str, str | None]:
+    country, province, city = location
+    district = None
+    if country in OFFLINE_SARS:
+        region, districts = OFFLINE_SARS[country]
+        district = districts.get(province)
+        country, province, city = "中国", region, region
+    elif country == "China":
+        country = "中国"
+        province = _OFFLINE_PROVINCES.get(province, province)
+        if province in {"北京市", "天津市", "上海市", "重庆市"}:
+            city = province
+    return {
+        "country": country or None,
+        "province": province or None,
+        "city": city or None,
+        "district": district,
+        "place": None,
+    }
+
+
 async def backfill_one(
     db: Database,
     photo_id: str,
@@ -176,42 +266,41 @@ async def backfill_one(
     写回检查 EXIF 身份，避免回填期间换图后发布旧位置。
     """
     coords = _parse_gps_from_exif(exif_json)
-    if coords is None:
-        if _looks_like_broken_gps(exif_json):
-            async with db.transaction():
-                await db.conn.execute(
-                    "UPDATE photos SET country = ?, province = NULL, city = NULL, "
-                    "district = NULL, place = NULL WHERE id = ? AND exif_json IS ?",
-                    (UNRESOLVED_COUNTRY, photo_id, exif_json),
-                )
-            return "unresolved"
+    if coords is None and not _looks_like_broken_gps(exif_json):
         return "skipped"
-    lat, lon = coords
-    result = await reverse(lat, lon, lang)
-    if result is None:
-        async with db.transaction():
-            await db.conn.execute(
-                "UPDATE photos SET country = ?, province = NULL, city = NULL, "
-                "district = NULL, place = NULL WHERE id = ? AND exif_json IS ?",
-                (UNRESOLVED_COUNTRY, photo_id, exif_json),
-            )
-        return "unresolved"
-    parts = _split_components(result["display_name"])
-    async with db.transaction():
-        await db.conn.execute(
+    result = await reverse(*coords, lang) if coords is not None else None
+    parts: dict[str, str | None] = {}
+    if result:
+        offline = result.get("offline_location")
+        parts = (
+            _offline_components(offline) if offline else _split_components(result["display_name"])
+        )
+    country = parts.get("country") or UNRESOLVED_COUNTRY
+    # A late failure cannot erase a successful lookup. Allow a concurrent
+    # success to replace the unresolved marker for the same input.
+    async with (
+        db.transaction() as conn,
+        conn.execute(
             "UPDATE photos SET country = ?, province = ?, city = ?, district = ?, place = ? "
-            "WHERE id = ? AND exif_json IS ?",
+            "WHERE id = ? AND exif_json IS ? AND input_needs_scan=0 "
+            "AND (country IS NULL OR (country = ? AND ? != ?))",
             (
-                parts["country"],
-                parts["province"],
-                parts["city"],
-                parts["district"],
-                parts["place"],
+                country,
+                parts.get("province"),
+                parts.get("city"),
+                parts.get("district"),
+                parts.get("place"),
                 photo_id,
                 exif_json,
+                UNRESOLVED_COUNTRY,
+                country,
+                UNRESOLVED_COUNTRY,
             ),
-        )
-    return "filled"
+        ) as cursor,
+    ):
+        if not cursor.rowcount:
+            return "skipped"
+    return "unresolved" if country == UNRESOLVED_COUNTRY else "filled"
 
 
 async def backfill_library_locations(
@@ -224,21 +313,15 @@ async def backfill_library_locations(
     """扫一个 library 内所有 country IS NULL 但有 exif_json 的 photo,逐张调
     reverse_geocoding 写回。Provider chain 自动 fallback；链路全失败时写入
     内部哨兵值,避免启动期反复重试永久无解坐标。"""
-    conn = db.conn
-    # 关键预过滤:只挑 EXIF 里真有经纬度字段的照片。
-    # 老逻辑只看 `country IS NULL AND exif_json IS NOT NULL`,会把 photos 表里
-    # 全部"没 GPS 但有 EXIF"的照片每次启动都重扫一遍 → 解析失败 → skipped += 1,
-    # 大库可能数千张照片永远在 backfill 队列里空跑。部分相机会写空 GPSInfo 容器,
-    # 所以这里必须看 GPSLatitude/GPSLongitude,不能只看 GPSInfo。
-    async with conn.execute(
-        "SELECT id, exif_json FROM photos "
-        "WHERE library_id = ? AND country IS NULL "
-        "AND exif_json IS NOT NULL "
-        "AND exif_json LIKE '%\"GPSLatitude\"%' "
-        "AND exif_json LIKE '%\"GPSLongitude\"%'",
-        (library_id,),
-    ) as cur:
-        rows = list(await cur.fetchall())  # 实化成 list 才能 len()/enumerate 二次遍历
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT id, exif_json FROM photos WHERE library_id = ? AND country IS NULL "
+            f"AND input_needs_scan=0 AND {GPS_CANDIDATE_SQL}",
+            (library_id,),
+        ) as cur,
+    ):
+        rows = list(await cur.fetchall())
 
     if not rows:
         return {"total": 0, "filled": 0, "skipped": 0, "unresolved": 0}
@@ -247,33 +330,22 @@ async def backfill_library_locations(
     skipped = 0
     unresolved = 0
     total = len(rows)
-    pending_writes = 0
     # Each write owns a short transaction; progress notifications remain batched.
     for i, row in enumerate(rows):
         try:
             status = await backfill_one(db, str(row["id"]), row["exif_json"], commit=False)
             if status == "filled":
                 filled += 1
-                pending_writes += 1
             elif status == "unresolved":
                 unresolved += 1
-                pending_writes += 1
             else:
                 skipped += 1
         except Exception:
             logger.exception("Location backfill failed for photo", photo_id=str(row["id"]))
             skipped += 1
-        # batch commit 触发:每 batch_size 张落盘 + 进度回调
-        if (i + 1) % batch_size == 0:
-            if pending_writes > 0:
-                pending_writes = 0
-            if progress_cb:
-                with contextlib.suppress(Exception):
-                    await progress_cb(library_id, i + 1, total)
-    # 最终进度
-    if progress_cb:
-        with contextlib.suppress(Exception):
-            await progress_cb(library_id, total, total)
+        if progress_cb and ((i + 1) % batch_size == 0 or i + 1 == total):
+            with contextlib.suppress(Exception):
+                await progress_cb(library_id, i + 1, total)
 
     # backfill 完整跑完单 library 后清 archive 聚合缓存 — backfill 期间不每张
     # invalidate(写入太频繁,缓存命中率会归零),完成时一次清空让羽迹页面看到

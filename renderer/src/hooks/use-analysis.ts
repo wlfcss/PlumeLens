@@ -94,6 +94,7 @@ export function useAnalysisProgress(
 
     if (!libraryId || !enabled) return undefined
     const detailQuery = { queryKey: LIBRARY_DETAIL_KEY(libraryId), exact: true }
+    const archiveQuery = { queryKey: ['archive'] }
     let source: EventSource | null = null
     let unsubscribeBridge: (() => void) | null = null
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -135,6 +136,10 @@ export function useAnalysisProgress(
         return
       }
 
+      // Immediate updates already refreshed the archive when the event arrived.
+      if (!flushImmediately) {
+        void qc.invalidateQueries(archiveQuery, { cancelRefetch: false })
+      }
       detailDirty = false
       flushImmediately = false
       const shouldInvalidateLibraries = librariesDirty
@@ -158,7 +163,14 @@ export function useAnalysisProgress(
       })
     }
 
+    const refreshArchive = (): void => {
+      // Don't wait for a slow library detail load or join an archive fetch
+      // that started before the last result was published.
+      void qc.cancelQueries(archiveQuery).then(() => qc.invalidateQueries(archiveQuery))
+    }
+
     const scheduleDetail = (immediate = false): void => {
+      if (immediate) refreshArchive()
       detailDirty = true
       librariesDirty = true
       flushImmediately ||= immediate
@@ -205,6 +217,9 @@ export function useAnalysisProgress(
         if (stopped || legacyFinished || (resultsChanged && (previous || active))) {
           scheduleDetail(Boolean(stopped || legacyFinished))
           maybeInvalidateLibraries(Boolean(stopped || legacyFinished))
+        } else if (!previous && parsed.desired_state === 'completed') {
+          // A short run can finish before the restarted stream's first frame.
+          refreshArchive()
         } else if (controlChanged) {
           maybeInvalidateLibraries(true)
         }

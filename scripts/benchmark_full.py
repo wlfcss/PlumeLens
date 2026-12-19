@@ -1,4 +1,4 @@
-"""完整管线 benchmark（YOLO + pose + IQA + pose 降档）— 跑指定文件夹的所有图。
+"""完整管线 benchmark（CPU，含飞版、双裁切画质和物种识别）— 跑指定文件夹的所有图。
 
 用法:
     uv run python scripts/benchmark_full.py /path/to/folder
@@ -8,49 +8,39 @@
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import statistics
 import sys
+import tempfile
 import time
 from pathlib import Path
-
-import onnxruntime as ort
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from engine.pipeline.detector import BirdDetector  # noqa: E402
-from engine.pipeline.grader import (  # noqa: E402
-    apply_pose_penalty,
-    grade,
-)
-from engine.pipeline.models import QualityGrade  # noqa: E402
-from engine.pipeline.pose import PoseDetector  # noqa: E402
-from engine.pipeline.preprocess import (  # noqa: E402
-    SUPPORTED_EXTENSIONS,
-    crop_bbox,
-    expand_for_iqa,
-    load_image,
-)
-from engine.pipeline.quality import QualityAssessor  # noqa: E402
-
-MODELS_DIR = ROOT / "engine" / "models"
-EXPAND_RATIO = 2.5
-MAX_ASPECT_RATIO = 2.0
-PADDING_RATIO = 0.10  # pose 紧裁切
-
-# 多套阈值
-THRESHOLDS_SET = [
-    ("当前 default (0.33, 0.43, 0.60)", (0.33, 0.43, 0.60)),
-    ("已改 (0.20, 0.45, 0.85)", (0.20, 0.45, 0.85)),
-    ("严苛 (0.30, 0.55, 0.85)", (0.30, 0.55, 0.85)),
-    ("超严 (0.50, 0.65, 0.88)", (0.50, 0.65, 0.88)),
-]
+from engine.core.config import Settings  # noqa: E402
+from engine.pipeline.grader import apply_pose_adjustment, grade  # noqa: E402
+from engine.pipeline.manager import PipelineManager, _select_best_detection  # noqa: E402
+from engine.pipeline.models import BirdAnalysis  # noqa: E402
+from engine.pipeline.preprocess import SUPPORTED_EXTENSIONS  # noqa: E402
 
 
-def make_session(path: Path) -> ort.InferenceSession:
-    so = ort.SessionOptions()
-    return ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
+def compare_grades(
+    detections: list[BirdAnalysis], thresholds: tuple[float, float, float]
+) -> tuple[str, str]:
+    """Re-select the primary bird for each threshold and pose policy."""
+    scores = [grade(bird.quality.combined, thresholds) for bird in detections]
+    with_pose = _select_best_detection(
+        [
+            bird.model_copy(update={"grade": apply_pose_adjustment(score, bird.pose)})
+            for bird, score in zip(detections, scores, strict=True)
+        ]
+    )
+    if with_pose is None:
+        return "no_bird", "no_bird"
+    best_iqa = max(bird.quality.combined for bird in detections)
+    return grade(best_iqa, thresholds).value, with_pose.grade.value
 
 
 def hist(name: str, scores: list[float]) -> None:
@@ -60,7 +50,7 @@ def hist(name: str, scores: list[float]) -> None:
     s = sorted(scores)
     print(f"\n=== {name}（n={len(scores)}） ===")
     print(
-        f"  min={s[0]:.3f}  median={s[len(s)//2]:.3f}  "
+        f"  min={s[0]:.3f}  median={statistics.median(s):.3f}  "
         f"mean={statistics.mean(scores):.3f}  max={s[-1]:.3f}"
     )
     buckets: dict[float, int] = collections.Counter()
@@ -69,41 +59,59 @@ def hist(name: str, scores: list[float]) -> None:
         buckets[b] += 1
     for b in sorted(buckets):
         bar = "#" * (buckets[b] // (max(1, len(scores) // 100)))
-        print(f"  [{b:.1f}, {b+0.1:.1f}): {buckets[b]:4}  {bar}")
-
-
-def grade_label(g: QualityGrade) -> str:
-    return g.value
+        print(f"  [{b:.1f}, {b + 0.1:.1f}): {buckets[b]:4}  {bar}")
 
 
 def pct(value: int, total: int) -> str:
     return f"{100 * value / total:.0f}%" if total else "-"
 
 
-def main(folder: str) -> None:
-    root = Path(folder)
-    files = sorted(p for p in root.rglob("*") if p.suffix.lower() in SUPPORTED_EXTENSIONS)
+def collect_images(root: Path) -> list[Path]:
+    return sorted(
+        p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+    )
+
+
+async def main(folder: str) -> None:
+    files = await asyncio.to_thread(collect_images, Path(folder))
     print(f"扫到 {len(files)} 张")
     if not files:
         return
 
-    print("加载模型...")
-    detector = BirdDetector(
-        make_session(MODELS_DIR / "yolo26l-bird-det.onnx"), input_size=1280,
-    )
-    pose = PoseDetector(make_session(MODELS_DIR / "bird_visibility11.onnx"), input_size=640)
-    iqa = QualityAssessor(
-        make_session(MODELS_DIR / "clipiqa_plus.onnx"),
-        make_session(MODELS_DIR / "hyperiqa.onnx"),
-        clipiqa_weight=0.40,
-        hyperiqa_weight=0.60,
-    )
-    print("模型加载完成")
+    with tempfile.TemporaryDirectory(prefix="plumelens-benchmark-") as tmp:
+        settings = Settings(
+            data_dir=Path(tmp),
+            logging_enabled=False,
+            require_iqa=True,
+            yolo_provider="cpu",
+            pose_provider="cpu",
+            iqa_provider="cpu",
+            species_provider="cpu",
+        )
+        pipeline = PipelineManager(settings)
+        try:
+            await pipeline.initialize()
+            missing = [name for name, loaded in pipeline.model_status.items() if not loaded]
+            if missing:
+                raise RuntimeError(f"完整评测需要加载以下模型 {missing}")
+            print(f"管线 {pipeline.pipeline_version}，执行后端 {pipeline.model_providers}")
+            await benchmark(files, pipeline, settings)
+        finally:
+            pipeline.close()
+
+
+async def benchmark(files: list[Path], pipeline: PipelineManager, settings: Settings) -> None:
+    thresholds = [
+        (f"当前配置 {settings.grade_thresholds}", settings.grade_thresholds),
+        ("旧版 (0.33, 0.43, 0.60)", (0.33, 0.43, 0.60)),
+        ("对照 (0.20, 0.45, 0.85)", (0.20, 0.45, 0.85)),
+        ("对照 (0.30, 0.55, 0.85)", (0.30, 0.55, 0.85)),
+        ("对照 (0.50, 0.65, 0.88)", (0.50, 0.65, 0.88)),
+    ]
 
     # 收集统计
     n_no_bird = 0
     n_failed = 0
-    bird_counts: list[int] = []
     clip_scores: list[float] = []
     hyper_scores: list[float] = []
     combined_scores: list[float] = []
@@ -112,86 +120,47 @@ def main(folder: str) -> None:
     no_pose_n = 0
     # 每个 (thresholds_name) → grade_counter
     grade_dist_iqa_only: dict[str, collections.Counter[str]] = {
-        name: collections.Counter() for name, _ in THRESHOLDS_SET
+        name: collections.Counter() for name, _ in thresholds
     }
     grade_dist_with_pose: dict[str, collections.Counter[str]] = {
-        name: collections.Counter() for name, _ in THRESHOLDS_SET
+        name: collections.Counter() for name, _ in thresholds
     }
 
     start_t = time.time()
     for i, path in enumerate(files):
         try:
-            image = load_image(path)
-            boxes = detector.detect(image, confidence_threshold=0.5)
-            if not boxes:
+            result = await pipeline.analyze(path)
+            if any(stage.status == "failed" for stage in result.stage_outcomes.values()):
+                raise RuntimeError("pipeline stage failed")
+            for name, th in thresholds:
+                iqa_label, adjusted_label = compare_grades(result.detections, th)
+                grade_dist_iqa_only[name][iqa_label] += 1
+                grade_dist_with_pose[name][adjusted_label] += 1
+
+            best = result.best
+            if best is None:
                 n_no_bird += 1
-                # 无鸟 → 都标 reject（前端 UI 会单独处理 bird_count=0）
-                for name, _ in THRESHOLDS_SET:
-                    grade_dist_iqa_only[name]["no_bird"] += 1
-                    grade_dist_with_pose[name]["no_bird"] += 1
                 continue
+            clip_scores.append(best.quality.clipiqa)
+            hyper_scores.append(best.quality.hyperiqa)
+            combined_scores.append(best.quality.combined)
 
-            # 选最大 bbox（粗略对应 best 鸟）
-            box = max(boxes, key=lambda b: (b.x2 - b.x1) * (b.y2 - b.y1))
-            bird_counts.append(len(boxes))
-            H, W = image.shape[:2]
-
-            # IQA: 大裁切
-            iqa_crop = expand_for_iqa(
-                image,
-                box.x1,
-                box.y1,
-                box.x2,
-                box.y2,
-                expand=EXPAND_RATIO,
-                max_aspect_ratio=MAX_ASPECT_RATIO,
-            )
-            iqa_scores = iqa.assess(iqa_crop)
-            clip_scores.append(iqa_scores.clipiqa)
-            hyper_scores.append(iqa_scores.hyperiqa)
-            combined_scores.append(iqa_scores.combined)
-
-            # Pose: 紧裁切
-            bw = box.x2 - box.x1
-            bh = box.y2 - box.y1
-            px = bw * PADDING_RATIO
-            py = bh * PADDING_RATIO
-            pad_x1 = max(0.0, box.x1 - px)
-            pad_y1 = max(0.0, box.y1 - py)
-            pad_x2 = min(float(W), box.x2 + px)
-            pad_y2 = min(float(H), box.y2 + py)
-            pose_crop = crop_bbox(image, pad_x1, pad_y1, pad_x2, pad_y2, expand_ratio=1.0)
-
-            try:
-                pose_info = pose.detect(pose_crop, crop_origin=(pad_x1, pad_y1))
-            except Exception:
-                pose_info = None
-
-            if pose_info is None:
+            if best.pose is None:
                 no_pose_n += 1
             else:
-                if pose_info.head_visible:
-                    head_visible_n += 1
-                if pose_info.eye_visible:
-                    eye_visible_n += 1
-
-            # 各阈值下的 grade
-            for name, th in THRESHOLDS_SET:
-                g_iqa = grade(iqa_scores.combined, th)
-                g_final = apply_pose_penalty(g_iqa, pose_info)
-                grade_dist_iqa_only[name][grade_label(g_iqa)] += 1
-                grade_dist_with_pose[name][grade_label(g_final)] += 1
+                head_visible_n += int(best.pose.head_visible)
+                eye_visible_n += int(best.pose.eye_visible)
 
         except Exception as e:
             n_failed += 1
-            print(f"  [skip] {path.name}: {e}")
+            print(f"  [skip] #{i + 1} {type(e).__name__}")
             continue
 
         if (i + 1) % 100 == 0:
             elapsed = time.time() - start_t
             rate = (i + 1) / elapsed
             eta = (len(files) - i - 1) / rate
-            print(f"  {i+1}/{len(files)}  [{rate:.1f} img/s, ETA {eta/60:.1f} min]")
+            print(f"  {i + 1}/{len(files)}  [{rate:.1f} img/s, ETA {eta / 60:.1f} min]")
 
     print(
         f"\n完成 {len(combined_scores)} 张  |  无鸟 {n_no_bird}  |  "
@@ -200,11 +169,14 @@ def main(folder: str) -> None:
 
     # === IQA 分布 ===
     print("\n" + "#" * 70)
-    print("# IQA 分布（new crop expand 2.5×）")
+    print("# 主鸟 IQA 分布（语义与技术双裁切）")
     print("#" * 70)
     hist("CLIPIQA+", clip_scores)
     hist("HyperIQA", hyper_scores)
-    hist("combined (0.35*CLIP + 0.65*Hyper)", combined_scores)
+    hist(
+        f"combined ({settings.clipiqa_weight}*CLIP + {settings.hyperiqa_weight}*Hyper)",
+        combined_scores,
+    )
 
     # === 姿态统计 ===
     print("\n" + "#" * 70)
@@ -212,12 +184,14 @@ def main(folder: str) -> None:
     print("#" * 70)
     n_pose_total = len(combined_scores) - no_pose_n
     if n_pose_total > 0:
-        print(f"  has pose:        {n_pose_total} ({100*n_pose_total/len(combined_scores):.1f}%)")
+        print(
+            f"  has pose:        {n_pose_total} ({100 * n_pose_total / len(combined_scores):.1f}%)"
+        )
         print(
             f"  head_visible:    {head_visible_n} "
             f"({100 * head_visible_n / n_pose_total:.1f}% of with-pose)"
         )
-        print(f"  eye_visible:     {eye_visible_n} ({100*eye_visible_n/n_pose_total:.1f}%)")
+        print(f"  eye_visible:     {eye_visible_n} ({100 * eye_visible_n / n_pose_total:.1f}%)")
     print(f"  no pose result:  {no_pose_n}")
 
     # === 分档对比 ===
@@ -226,7 +200,7 @@ def main(folder: str) -> None:
     print(f"# 分档分布（n={n_total}，含 {n_no_bird} 张 no_bird）")
     print("#" * 70)
 
-    for name, _ in THRESHOLDS_SET:
+    for name, _ in thresholds:
         print(f"\n{name}")
         print(
             f"  {'':<22}  {'reject':>10} {'record':>10} {'usable':>10} "
@@ -234,7 +208,7 @@ def main(folder: str) -> None:
         )
         for label, dist in [
             ("仅 IQA", grade_dist_iqa_only[name]),
-            ("IQA+pose 降档", grade_dist_with_pose[name]),
+            ("IQA+姿态调整", grade_dist_with_pose[name]),
         ]:
             r = dist.get("reject", 0)
             rc = dist.get("record", 0)
@@ -253,4 +227,4 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("Usage: benchmark_full.py /path/to/folder")
         sys.exit(1)
-    main(sys.argv[1])
+    asyncio.run(main(sys.argv[1]))

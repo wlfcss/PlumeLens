@@ -97,6 +97,10 @@ class IllegalTransitionError(Exception):
     """Attempted transition violates the state machine."""
 
 
+class LostTaskClaimError(IllegalTransitionError):
+    """A timeout or input change retired this particular attempt."""
+
+
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -163,10 +167,14 @@ async def _attach_legacy_runs(db: Database, library_id: str | None = None) -> No
 
 
 async def get_library_control(db: Database, library_id: str) -> dict:
-    async with db.read_snapshot() as conn, conn.execute(
-        "SELECT id,desired_state FROM analysis_runs WHERE library_id=? ORDER BY rowid DESC LIMIT 1",
-        (library_id,),
-    ) as cur:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT id,desired_state FROM analysis_runs WHERE library_id=? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (library_id,),
+        ) as cur,
+    ):
         row = await cur.fetchone()
     return {
         "run_id": str(row["id"]) if row else None,
@@ -177,17 +185,19 @@ async def get_library_control(db: Database, library_id: str) -> dict:
 async def get_task_force_rerun(db: Database, task: Task) -> bool:
     if not task.run_id:
         return False
-    async with db.read_snapshot() as conn, conn.execute(
-        "SELECT force_rerun FROM analysis_runs WHERE id=?", (task.run_id,)
-    ) as cur:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute("SELECT force_rerun FROM analysis_runs WHERE id=?", (task.run_id,)) as cur,
+    ):
         row = await cur.fetchone()
     return bool(row and row[0])
 
 
-async def _run_desired_state(db: Database, run_id: str | None) -> str:
-    async with db.read_snapshot() as conn, conn.execute(
-        "SELECT desired_state FROM analysis_runs WHERE id=?", (run_id,)
-    ) as cur:
+async def get_run_desired_state(db: Database, run_id: str | None) -> str:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute("SELECT desired_state FROM analysis_runs WHERE id=?", (run_id,)) as cur,
+    ):
         row = await cur.fetchone()
     return str(row[0]) if row else "running"
 
@@ -310,10 +320,13 @@ async def enqueue_library(
                 force_rerun=True,
             )
 
-    async with db.read_snapshot() as conn, conn.execute(
-        "SELECT id FROM photos WHERE library_id = ? AND file_hash IS NOT NULL",
-        (library_id,),
-    ) as cur:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT id FROM photos WHERE library_id = ? AND file_hash IS NOT NULL",
+            (library_id,),
+        ) as cur,
+    ):
         rows = await cur.fetchall()
     photo_ids = [str(r["id"]) for r in rows]
     return await enqueue_photos(
@@ -348,10 +361,13 @@ async def list_tasks(
         params.append(status.value)
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     params.append(limit)
-    async with db.read_snapshot() as conn, conn.execute(
-        f"SELECT * FROM task_queue {where} ORDER BY priority DESC, created_at ASC LIMIT ?",
-        params,
-    ) as cur:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            f"SELECT * FROM task_queue {where} ORDER BY priority DESC, created_at ASC LIMIT ?",
+            params,
+        ) as cur,
+    ):
         rows = await cur.fetchall()
     return [_row_to_task(r) for r in rows]
 
@@ -392,12 +408,30 @@ async def clear_terminal_tasks(db: Database, library_id: str) -> int:
 
 
 async def get_task(db: Database, task_id: str) -> Task | None:
-    async with db.read_snapshot() as conn, conn.execute(
-        "SELECT * FROM task_queue WHERE id = ?",
-        (task_id,),
-    ) as cur:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT * FROM task_queue WHERE id = ?",
+            (task_id,),
+        ) as cur,
+    ):
         row = await cur.fetchone()
     return _row_to_task(row) if row else None
+
+
+async def require_current_claim(db: Database, claim: Task) -> None:
+    """Check inside the transaction publishing a result or changing task state.
+
+    The sweeper can requeue an attempt while inference is still in a worker
+    thread. A retry has the same task id, but a different start and attempt.
+    """
+    async with db.conn.execute(
+        "SELECT 1 FROM task_queue WHERE id=? AND status='processing' "
+        "AND started_at IS ? AND attempts=? AND input_revision=?",
+        (claim.id, claim.started_at, claim.attempts, claim.input_revision),
+    ) as cur:
+        if await cur.fetchone() is None:
+            raise LostTaskClaimError(f"Expired task attempt: {claim.id}")
 
 
 # ---------------------------------------------------------------------------
@@ -540,7 +574,7 @@ async def mark_failed_with_retry(
         next_status = (
             TaskStatus.DEAD if permanent or task.attempts >= MAX_ATTEMPTS else TaskStatus.PENDING
         )
-        desired_state = await _run_desired_state(db, task.run_id)
+        desired_state = await get_run_desired_state(db, task.run_id)
         if desired_state == "cancelled":
             next_status = TaskStatus.CANCELLED
         elif desired_state == "paused" and next_status is TaskStatus.PENDING:
@@ -661,29 +695,34 @@ async def mark_stuck_tasks_failed(
     Returns: 处理的 stuck task 数。
     """
     cutoff = (datetime.now(UTC) - timedelta(seconds=threshold_sec)).isoformat()
-    conn = db.conn
-    async with conn.execute(
-        "SELECT id FROM task_queue WHERE status = ? AND started_at IS NOT NULL AND started_at < ?",
-        (TaskStatus.PROCESSING.value, cutoff),
-    ) as cur:
-        stuck_ids = [str(row["id"]) for row in await cur.fetchall()]
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT * FROM task_queue WHERE status = ? AND started_at IS NOT NULL "
+            "AND started_at < ?",
+            (TaskStatus.PROCESSING.value, cutoff),
+        ) as cur,
+    ):
+        stuck_tasks = [_row_to_task(row) for row in await cur.fetchall()]
 
-    if not stuck_ids:
+    if not stuck_tasks:
         return 0
 
     handled = 0
-    for task_id in stuck_ids:
+    for task in stuck_tasks:
         try:
-            await mark_failed_with_retry(
-                db,
-                task_id,
-                f"Stuck in PROCESSING > {threshold_sec}s — assumed worker hang",
-            )
+            async with db.transaction():
+                await require_current_claim(db, task)
+                await mark_failed_with_retry(
+                    db,
+                    task.id,
+                    f"Stuck in PROCESSING > {threshold_sec}s — assumed worker hang",
+                )
             handled += 1
         except IllegalTransitionError:
-            await logger.ainfo("Stuck task already moved by worker", task_id=task_id)
+            await logger.ainfo("Stuck task already moved by worker", task_id=task.id)
         except Exception:
-            logger.exception("Failed to mark stuck task as failed", task_id=task_id)
+            logger.exception("Failed to mark stuck task as failed", task_id=task.id)
     if handled > 0:
         await logger.awarning(
             "Marked stuck tasks as failed",

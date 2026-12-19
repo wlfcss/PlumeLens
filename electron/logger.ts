@@ -19,6 +19,7 @@ import { randomBytes } from 'crypto'
 import {
   appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -123,7 +124,7 @@ export class ClientLogger {
     this.sessionId = options.sessionId ?? randomBytes(4).toString('hex')
     this.deviceId = options.deviceId ?? null
     this.consent = options.consent ?? 'unset'
-    this.enabled = options.enabled ?? false
+    this.enabled = this.consent === 'enabled' && options.enabled === true
     this.level = options.level ?? 'info'
     this.mirrorToStderr = options.mirrorToStderr ?? false
     this.maxFileBytes = options.maxFileBytes ?? CLIENT_LOG_LIMITS.maxFileBytes
@@ -203,7 +204,7 @@ export class ClientLogger {
     const wasEnabled = this.enabled
     if (next.consent !== undefined) this.consent = next.consent
     if (next.level !== undefined) this.level = next.level
-    if (next.enabled !== undefined) this.enabled = next.enabled
+    this.enabled = this.consent === 'enabled' && (next.enabled ?? wasEnabled)
 
     if (this.enabled && !wasEnabled) {
       this.activateDiskLogging()
@@ -255,11 +256,16 @@ export class ClientLogger {
     }
   }
 
+  redactOutput(line: string): string {
+    return redactText(line, this.getRedactorOptions())
+  }
+
   private ensureDirs(): boolean {
     try {
       mkdirSync(this.logsDir, { recursive: true })
+      if (!lstatSync(this.logsDir).isDirectory()) return false
       mkdirSync(this.crashDir, { recursive: true })
-      return true
+      return lstatSync(this.crashDir).isDirectory()
     } catch {
       return false
     }
@@ -334,7 +340,11 @@ export class ClientLogger {
         if (name === 'client.jsonl' || name === 'engine.jsonl' || name === ACTIVE_SESSION_FILE) {
           continue
         }
-        if (/^(client\.jsonl\.\d+|engine\.jsonl\.\d+|engine\.stderr\..+\.log|electron\.log(\.old)?)$/.test(name)) {
+        if (
+          /^(client\.jsonl\.\d+|engine\.jsonl\.\d+|engine\.stderr\..+\.log|electron\.log(\.old)?)$/.test(
+            name,
+          )
+        ) {
           const full = join(this.logsDir, name)
           try {
             const st = statSync(full)
@@ -432,7 +442,7 @@ export class ClientLogger {
       redactorOpts,
     )
 
-    if (this.mirrorToStderr) {
+    if (this.enabled && this.mirrorToStderr) {
       const metaText = entry.meta ? ` ${JSON.stringify(entry.meta)}` : ''
       const errText = entry.error ? ` err=${entry.error.name}:${entry.error.message}` : ''
       process.stderr.write(
@@ -561,10 +571,13 @@ export class ClientLogger {
 
   private scheduleFlush(delayMs = FLUSH_INTERVAL_MS): void {
     if (this.flushTimer) return
-    this.flushTimer = setTimeout(() => {
-      this.flushTimer = null
-      void this.flush()
-    }, Math.max(0, delayMs))
+    this.flushTimer = setTimeout(
+      () => {
+        this.flushTimer = null
+        void this.flush()
+      },
+      Math.max(0, delayMs),
+    )
   }
 
   async flush(): Promise<void> {
@@ -612,6 +625,8 @@ export class ClientLogger {
         this.consecutiveWriteErrors = 0
         this.writeBlockedUntil = 0
       } catch {
+        // A disabled session must never retry a write after it has been cleared.
+        if (!this.enabled) return
         // Back off on ENOSPC or Windows AV locks without throwing.
         this.consecutiveWriteErrors += 1
         const delay = Math.min(
@@ -625,13 +640,13 @@ export class ClientLogger {
         this.pendingLines.unshift(...keep)
         this.pendingBytes += Math.min(bytes, Buffer.byteLength(keep.join(''), 'utf-8'))
         this.scheduleFlush(delay)
-      } finally {
-        this.flushPromise = null
-        if (this.pendingLines.length > 0 && Date.now() >= this.writeBlockedUntil) {
-          this.scheduleFlush(FLUSH_INTERVAL_MS)
-        }
       }
-    })()
+    })().finally(() => {
+      this.flushPromise = null
+      if (this.pendingLines.length > 0 && Date.now() >= this.writeBlockedUntil) {
+        this.scheduleFlush(FLUSH_INTERVAL_MS)
+      }
+    })
 
     this.flushPromise = run
     return run
@@ -652,6 +667,18 @@ export class ClientLogger {
     if (this.pendingLines.length > 0 && Date.now() >= this.writeBlockedUntil) {
       await this.flush()
     }
+  }
+
+  /** Drop any unwritten backlog (e.g. disk full) before clearing log history. */
+  discardPending(): void {
+    if (this.flushTimer) clearTimeout(this.flushTimer)
+    this.flushTimer = null
+    this.pendingLines = []
+    this.preConsentBuffer = []
+    this.pendingBytes = 0
+    this.droppedOnWriteError = 0
+    this.writeBlockedUntil = 0
+    this.consecutiveWriteErrors = 0
   }
 
   /**
@@ -756,7 +783,12 @@ export function getClientLogger(): ClientLogger | null {
 export function getScopedLogger(scope: string, processKind: LogProcess = 'main'): ScopedLogger {
   const instance = activeLogger
   if (instance) return instance.child(scope, processKind)
-  const fallback = (level: LogLevel, event: string, meta?: Record<string, unknown>, error?: unknown): void => {
+  const fallback = (
+    level: LogLevel,
+    event: string,
+    meta?: Record<string, unknown>,
+    error?: unknown,
+  ): void => {
     if (level === 'warn' || level === 'error') {
       const detail = error instanceof Error ? error.message : error ? String(error) : ''
       const metaPart = meta ? ` ${JSON.stringify(meta)}` : ''

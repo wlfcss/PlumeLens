@@ -129,8 +129,7 @@ def fetch_commons_metadata(
                 title = str(page.get("title") or "")
                 metadata_by_title[title_key(title)] = {
                     "commons_title": title,
-                    "commons_page_url": info.get("descriptionurl")
-                    or commons_file_page_url(title),
+                    "commons_page_url": info.get("descriptionurl") or commons_file_page_url(title),
                     "license": metadata_value(extmetadata, "LicenseShortName")
                     or metadata_value(extmetadata, "UsageTerms"),
                     "license_url": metadata_value(extmetadata, "LicenseUrl"),
@@ -160,10 +159,18 @@ def enrich_manifest(
         if not isinstance(item, dict):
             continue
         title = commons_file_title(item.get("source_url"))
+        same_title = title and title_key(title) == title_key(item.get("commons_title"))
         item["commons_title"] = title
         item["commons_page_url"] = commons_file_page_url(title)
         metadata = metadata_by_title.get(title_key(title))
-        if not metadata and item.get("attribution_status") == "resolved":
+        if metadata and not metadata.get("license"):
+            metadata = None
+        if (
+            not metadata
+            and same_title
+            and item.get("attribution_status") == "resolved"
+            and item.get("license")
+        ):
             metadata = {
                 key: item.get(key)
                 for key in (

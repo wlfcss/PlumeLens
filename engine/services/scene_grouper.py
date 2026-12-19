@@ -32,6 +32,7 @@ from engine.pipeline.scene_grouping import (
     compute_similarity,
     load_image_for_similarity,
 )
+from engine.services import archive_cache
 
 logger = structlog.stdlib.get_logger()
 
@@ -191,11 +192,14 @@ async def regroup_library(
         skipped: 缩略图缺失/加载失败被跳过的对数
     """
     # 取所有 photo，优先按 EXIF DateTimeOriginal 排序；缺失时回退 file_mtime。
-    async with db.conn.execute(
-        "SELECT id, file_name, thumb_preview, file_mtime, created_at, exif_json, input_revision "
-        "FROM photos WHERE library_id = ? ",
-        (library_id,),
-    ) as cur:
+    async with (
+        db.read_snapshot() as conn,
+        conn.execute(
+            "SELECT id, file_name, thumb_preview, file_mtime, created_at, exif_json, "
+            "input_revision FROM photos WHERE library_id = ? AND input_needs_scan=0",
+            (library_id,),
+        ) as cur,
+    ):
         rows = sorted(
             await cur.fetchall(),
             key=_shot_sort_key,
@@ -250,20 +254,25 @@ async def regroup_library(
             prev_row = row
 
     # Publish only if none of the scene inputs changed during the CPU work.
-    async with db.transaction():
-        async with db.conn.execute(
-            "SELECT id,input_revision FROM photos WHERE library_id=?",
+    async with db.transaction() as conn:
+        async with conn.execute(
+            "SELECT id,input_revision,thumb_preview,file_mtime,exif_json "
+            "FROM photos WHERE library_id=? AND input_needs_scan=0",
             (library_id,),
         ) as cur:
-            current = {str(row["id"]): int(row["input_revision"]) for row in await cur.fetchall()}
-        expected = {str(row["id"]): int(row["input_revision"]) for row in rows}
+            current = {tuple(row) for row in await cur.fetchall()}
+        expected = {
+            (r["id"], r["input_revision"], r["thumb_preview"], r["file_mtime"], r["exif_json"])
+            for r in rows
+        }
         if current != expected:
             return {"scanned": 0, "scenes": 0, "skipped": len(rows)}
-        await db.conn.executemany(
+        await conn.executemany(
             "UPDATE photos SET scene_id = ? WHERE id = ?",
             updates,
         )
 
+    archive_cache.invalidate()
     scenes = scene_id + 1
     await logger.ainfo(
         "Library scene grouping completed",

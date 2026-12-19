@@ -11,6 +11,7 @@ import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, existsSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
+import { LOG_CONSENT_VERSION } from '../../../shared/client-log.js'
 import { engineStartupTimeout } from '../../../shared/engine-request-timeout.js'
 
 const __filename = fileURLToPath(import.meta.url)
@@ -80,6 +81,24 @@ export function cleanupDataDir(dir: string): void {
   }
 }
 
+export function packagedLaunchEnv(disableCloseConfirm = true): Record<string, string> {
+  const launchEnv: Record<string, string> = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    // Strip ELECTRON_RUN_AS_NODE if inherited from an Electron-based IDE/harness,
+    // otherwise Electron boots as plain Node and rejects Chromium debugging flags.
+    if (key === 'ELECTRON_RUN_AS_NODE' || value === undefined) continue
+    launchEnv[key] = value
+  }
+  // 防止 engine lifespan 的 _kill_orphan_engines 通过 pgrep -f 误杀用户正在跑
+  // 的 PlumeLens engine(那个 engine 跑在不同 data dir,但 binary 名一致)。
+  launchEnv.PLUMELENS_SKIP_ORPHAN_KILL = '1'
+  // 默认自动化关闭应用时跳过二次确认;需要覆盖真实确认弹窗的 spec 可显式关闭。
+  launchEnv.PLUMELENS_E2E_DISABLE_CLOSE_CONFIRM = disableCloseConfirm ? '1' : '0'
+  // 默认跳过首次启动的本地日志知情同意弹窗，避免阻挡既有 E2E 交互路径。
+  launchEnv.PLUMELENS_E2E_SKIP_LOG_CONSENT ??= '1'
+  return launchEnv
+}
+
 /**
  * Launch packaged Electron app pointing at a custom data dir.
  *
@@ -101,7 +120,7 @@ export async function launchApp(
         JSON.stringify(
           {
             loggingConsent: 'enabled',
-            loggingConsentVersion: 1,
+            loggingConsentVersion: LOG_CONSENT_VERSION,
             loggingEnabled: true,
             loggingLevel: 'info',
           },
@@ -112,22 +131,6 @@ export async function launchApp(
       )
     }
   }
-  const launchEnv: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) {
-    // Strip ELECTRON_RUN_AS_NODE if inherited from an Electron-based IDE/harness,
-    // otherwise Electron boots as plain Node and rejects Chromium debugging flags.
-    if (key === 'ELECTRON_RUN_AS_NODE' || value === undefined) continue
-    launchEnv[key] = value
-  }
-  // 防止 engine lifespan 的 _kill_orphan_engines 通过 pgrep -f 误杀用户正在跑
-  // 的 PlumeLens engine(那个 engine 跑在不同 data dir,但 binary 名一致)。
-  launchEnv.PLUMELENS_SKIP_ORPHAN_KILL = '1'
-  // 默认自动化关闭应用时跳过二次确认;需要覆盖真实确认弹窗的 spec 可显式关闭。
-  if (disableCloseConfirm) {
-    launchEnv.PLUMELENS_E2E_DISABLE_CLOSE_CONFIRM = '1'
-  }
-  // 默认跳过首次启动的本地日志知情同意弹窗，避免阻挡既有 E2E 交互路径。
-  launchEnv.PLUMELENS_E2E_SKIP_LOG_CONSENT ??= '1'
   const app = await _electron.launch({
     executablePath: APP_PATH,
     args: [
@@ -137,7 +140,7 @@ export async function launchApp(
       `--user-data-dir=${dataDir}`,
       ...(options.extraArgs ?? []),
     ],
-    env: launchEnv,
+    env: packagedLaunchEnv(disableCloseConfirm),
     timeout: 30_000,
   })
   // stdout/stderr 透出来便于 CI 失败时定位
